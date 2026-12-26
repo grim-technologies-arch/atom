@@ -45,6 +45,7 @@ All providers' models are in one `/model` list: pick a name and atom switches to
 | `ctrl+e` / `alt+e` | expand or collapse tool outputs, diffs and call groups (`ctrl+e` when input is empty, `alt+e` anytime) |
 | `ctrl+o` | expand reasoning |
 | `ctrl+v` | paste a clipboard image |
+| `ctrl+t`, `/voice` or a click on 🎤 | dictate: atom listens until you press `ctrl+t` or Enter, then types what you said at the cursor for you to check and send. Esc cancels. See [Speech to text](#speech-to-text) |
 | `ctrl+g` or `/enhance [text]` | optional prompt enhancer: your current model rewrites the draft into a task atom can finish in one go (goal, files, what done looks like, how to verify, independent steps), using the project layout, past checks and the last few messages. The rewrite replaces the draft for you to review and send; `ctrl+g` again restores yours, or cancels while it's working |
 | click | what lights up under the mouse can be clicked: tool calls, groups and reasoning unfold, and menus, lists, answers, the scrollbar, the model's name and the keys named on screen work too. Everything has a key as well |
 | drag over the transcript | select text (a double-click takes one word); it's copied when you release, without gutters and line numbers (`ctrl+c` copies it again). Hold Shift while dragging to use your terminal's own selection instead |
@@ -172,6 +173,14 @@ When the model does a dedicated tool's job through bash or python (`cat`, `grep`
 
 Mods customize Atom: slash commands, tools, themes, hooks, keys, the header, footer and other parts of the interface, instructions, skills and default settings. Ask Atom to make one, or try a bundled one with `/mods browse`. Install a folder with `atom mods install PATH`, review it with `atom mods show NAME`, and activate it with `atom mods enable NAME`. Inside Atom, use `/mods help` for management commands and `/mods reload` to pick up changes made in your shell. Use `--no-mods` to start without them. Mods were called plugins up to 0.3.7, and the old names still work.
 
+## Speech to text
+
+The microphone at the right end of the input box, `ctrl+t` or `/voice` starts a recording of up to five minutes. A bar beside the microphone shows how loud you are. Stop with the same key, a click or Enter, and the words appear at the cursor. Nothing is sent to the model until you send it.
+
+- **Recording** uses the system's default microphone, through `parecord`, `arecord`, `pw-record` or `ffmpeg` on Linux and FreeBSD, and `rec` (sox) or `ffmpeg` on macOS. Windows and Android aren't supported yet.
+- **Transcribing** uses the first of these you have: the server in `stt_url`, a Groq, OpenAI or Mistral key, or your ChatGPT login. The audio goes to that service. Atom doesn't save it.
+- **On your own machine**, run any server with OpenAI's `/audio/transcriptions`, or whisper.cpp's, and set its address: `/settings stt_url http://localhost:8000/v1` (for whisper.cpp `http://localhost:8080/inference`). `stt_model` picks another model.
+
 ## Skills
 
 Skills are folders with a `SKILL.md`, in Claude Code's format. atom reads them from `.atom/skills` and `.claude/skills` in the project, its own `skills` folder in the config directory, and `~/.claude/skills`. The system prompt lists only each skill's name and description; the model loads a skill's text with the `skill` tool when the task calls for it, so an unused skill costs one line.
@@ -277,6 +286,7 @@ Every chat request re-sends the whole conversation, so the context size *is* the
 | `code_mode` | route tool calls through one `python` tool (`atom.*` API) instead of one schema per tool; default `false`: the model gets every tool directly *and* `atom.*` inside `python` for chains; `true` keeps only `python` |
 | `lsp`, `sandbox`, `adaptive_effort` | enable/disable built-in LSP (`true`), OS shell sandbox (`false`), and adaptive effort escalation (`true`) |
 | `brave_api_key`, `google_cse_key` + `google_cse_cx`, `tavily_api_key`, `searx_url` | search tool engines, tried in that order (also `BRAVE_API_KEY`, `GOOGLE_CSE_KEY`/`GOOGLE_CSE_CX`, `TAVILY_API_KEY`, `SEARXNG_URL`); without them it falls back to DuckDuckGo, then to keyless Stack Exchange, Hacker News and Wikipedia |
+| `stt_url`, `stt_key`, `stt_model` | your own [speech to text](#speech-to-text) server, its key (may be `$ENV_VAR`) and the model |
 | `scratch_dir` | folder for scratchpads and other working files, an absolute path or `~/…`; default `scratch` in atom's data directory (`~/.local/share/atom/scratch` on Linux) |
 | `auto_accept`, `mods` | start with auto-accept on, like `--yolo` (`false`); load installed [mods](mods.md) (`true`) |
 | `output_cap`, `read_lines`, `reminder_every` | characters of tool output the model sees (`20000`), lines a read returns (`2000`), tool rounds between reminders of the request (`20`, `0` = off) |
@@ -322,3 +332,4 @@ The code is in `src/`:
 | `config.rs` | config and login |
 | `interop.rs` | Claude Code, Codex and OpenCode sessions |
 | `net.rs`, `media.rs` | fetch and search, images and PDFs |
+| `speech.rs` | recording and speech to text |

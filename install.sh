@@ -40,6 +40,11 @@ install_atom() (
     else
         default_dir=$HOME/.local/bin
     fi
+    # Newer releases are for Linux only for now.
+    if [ "$os" != Linux ]; then
+        version=v0.3.7
+        base="https://github.com/riz3y0/atom/releases/download/$version"
+    fi
     dir=${ATOM_INSTALL_DIR:-"$default_dir"}
     case "$dir" in /*) ;; *) echo "ATOM_INSTALL_DIR must be an absolute path" >&2; exit 1 ;; esac
     mkdir -p "$dir"

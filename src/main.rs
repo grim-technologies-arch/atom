@@ -4,6 +4,7 @@ mod app;
 mod http;
 mod cluster;
 mod skills;
+mod speech;
 mod config;
 mod interop;
 mod lsp;

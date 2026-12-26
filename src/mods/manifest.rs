@@ -20,8 +20,8 @@ pub const EVENTS: [&str; 7] = ["session_start", "turn_start", "tool_start", "too
 /// The words a header or footer template can contain, in braces.
 pub const FIELDS: [&str; 9] = ["model", "effort", "cwd", "branch", "context", "cache", "cost", "session", "status"];
 
-/// Settings a mod can't touch: secrets are refused by kind, these because they decide what runs or where files go.
-const PROTECTED: [&str; 5] = ["auto_accept", "sandbox", "mods", "scratch_dir", "searx_url"];
+/// Settings a mod can't touch: secrets are refused by kind, these because they decide what runs or where data goes.
+const PROTECTED: [&str; 6] = ["auto_accept", "sandbox", "mods", "scratch_dir", "searx_url", "stt_url"];
 
 pub type Rgb = (u8, u8, u8);
 pub type Theme = BTreeMap<String, Rgb>;

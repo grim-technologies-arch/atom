@@ -65,6 +65,9 @@ impl Request {
     pub fn send_string(self, body: &str) -> Result<Response, Error> {
         self.execute(body)
     }
+    pub fn send_bytes(self, body: &[u8]) -> Result<Response, Error> {
+        self.execute(body)
+    }
     fn execute(self, body: impl ureq::AsSendBody) -> Result<Response, Error> {
         let req = self.builder.body(body).map_err(ureq::Error::Http)?;
         let agent = &self.client.0;

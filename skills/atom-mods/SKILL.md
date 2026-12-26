@@ -34,7 +34,7 @@ Atom reads its installed copy, not your folder: after an edit, `update` and enab
     "turn_end": "done",
     "tool_end": {"tools": ["edit", "write"], "run": "./lint \"$ATOM_PATH\"", "feedback": true, "timeout": 30}
   },
-  "keys": {"f6": "/studio:log", "alt+t": "!cargo test", "ctrl+t": "text to insert"},
+  "keys": {"f6": "/studio:log", "alt+t": "!cargo test", "alt+i": "text to insert"},
   "ui": {"brand": "studio", "mark": "◆", "status": {"run": "date +%H:%M", "every": 30}, "header": "{status}"},
   "instructions": "Added to every session's system prompt.",
   "skills": {"release": {"description": "When to load it", "text": ["# Releasing", "1. …"]}},
@@ -51,7 +51,7 @@ Names: up to 24 lowercase letters, digits and single underscores. Texts, prompts
 - Hook commands get `$ATOM_EVENT`, `$ATOM_TOOL`, `$ATOM_PATH`, `$ATOM_COMMAND`, `$ATOM_OK`, `$ATOM_MESSAGE`, and all of it as JSON on stdin. Tool hooks hold up the tool: keep them quick.
 - **keys**: `ctrl+` or `alt+` and a character, `shift+` for letters, or `f1`-`f12`. The value is a slash command, a `!shell command`, or text to insert. They win over atom's own keys, so don't take Ctrl+P, F2, F3 or F4 unasked.
 - **ui**: `brand`, `mark`, `prompt` and `spinner` frames (each one column wide), `placeholder`, `thinking`, `header`, `footer` (replaces the key hints), `status`. Templates take `{model} {effort} {cwd} {branch} {context} {cache} {cost} {session} {status}`.
-- **settings** are defaults: what the user saved wins. Secrets, `auto_accept`, `sandbox`, `mods`, `scratch_dir` and `searx_url` are refused.
+- **settings** are defaults: what the user saved wins. Secrets, `auto_accept`, `sandbox`, `mods`, `scratch_dir`, `searx_url` and `stt_url` are refused.
 
 ## Do it well
 

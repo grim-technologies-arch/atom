@@ -37,10 +37,12 @@ pub(super) enum Hit {
     Bottom,
     /// The welcome atom.
     Atom,
+    /// The microphone in the composer.
+    Mic,
 }
 
 /// Keys as they are written on screen, and what pressing them sends.
-const PRESS: [(&str, KeyCode, KeyModifiers); 22] = [
+const PRESS: [(&str, KeyCode, KeyModifiers); 23] = [
     ("f2", KeyCode::F(2), KeyModifiers::NONE),
     ("enter", KeyCode::Enter, KeyModifiers::NONE),
     ("esc", KeyCode::Esc, KeyModifiers::NONE),
@@ -64,6 +66,7 @@ const PRESS: [(&str, KeyCode, KeyModifiers); 22] = [
     ("y", KeyCode::Char('y'), KeyModifiers::NONE),
     ("f3", KeyCode::F(3), KeyModifiers::NONE),
     ("f4", KeyCode::F(4), KeyModifiers::NONE),
+    ("ctrl+t", KeyCode::Char('t'), KeyModifiers::CONTROL),
 ];
 /// The session view, behind the telemetry and the plan.
 pub(super) const SESSION: Hit = Hit::Key(0);
@@ -100,6 +103,7 @@ impl Hit {
             Hit::Bar => (9, 0),
             Hit::Bottom => (10, 0),
             Hit::Atom => (11, 0),
+            Hit::Mic => (12, 0),
         };
         format!("\x1b[{kind};{n}z")
     }
@@ -119,6 +123,7 @@ impl Hit {
             "9" => Hit::Bar,
             "10" => Hit::Bottom,
             "11" => Hit::Atom,
+            "12" => Hit::Mic,
             _ => return None,
         })
     }
@@ -454,6 +459,7 @@ impl Ui {
             }
             Hit::Bottom => self.scroll_to(0),
             Hit::Atom => self.spin.kick(),
+            Hit::Mic => self.voice_key(),
             Hit::Composer | Hit::Bar => {}
         }
     }

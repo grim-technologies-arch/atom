@@ -7,6 +7,7 @@ mod preview;
 mod enhance;
 mod glow;
 mod mods;
+mod voice;
 mod lottery;
 mod pointer;
 mod screen;
@@ -494,7 +495,7 @@ struct Entry {
 }
 
 /// (name, description, takes an argument), in the order the menu shows them.
-const COMMANDS: [(&str, &str, bool); 50] = [
+const COMMANDS: [(&str, &str, bool); 51] = [
     ("model", "show or set the model", true),
     ("resume", "switch to a saved session of this directory", true),
     ("undo", "revert files and conversation to a checkpoint", true),
@@ -505,6 +506,7 @@ const COMMANDS: [(&str, &str, bool); 50] = [
     ("copy", "copy last reply · code · output · all (or drag over text)", false),
     ("goal", "keep working on TEXT across turns until it's really done · clear", true),
     ("enhance", "rewrite a prompt so atom can do it in one go · ctrl+g", true),
+    ("voice", "dictate: speak, and the words are typed for you · ctrl+t", false),
     ("help", "keys and commands", false),
     ("clear", "start a new session", false),
     ("context", "inspect request · system, tools or message number", false),
@@ -561,7 +563,7 @@ fn command_group(name: &str) -> &'static str {
     ""
 }
 
-const KEYS: &str = "Ctrl+P commands · F3 timeline · F4 workspace · F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · ctrl+g enhances your prompt · click whatever lights up under the mouse · drag over text or double-click a word to copy it · /copy code|output|all · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
+const KEYS: &str = "Ctrl+P commands · F3 timeline · F4 workspace · F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · ctrl+g enhances your prompt · ctrl+t or the microphone types what you say · click whatever lights up under the mouse · drag over text or double-click a word to copy it · /copy code|output|all · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
 
 enum Msg {
     Preview(Instant, Res<Vec<String>>, Option<mpsc::Sender<Res<()>>>),
@@ -570,6 +572,8 @@ enum Msg {
     ImagePasted(Result<String, String>),
     /// A prompt rewrite for the draft it was asked for.
     Enhanced(String, Res<String>),
+    /// What was said in the recording with this number.
+    Heard(u64, Res<String>),
     FilesLoaded(Vec<String>),
     SessionsLoaded(Vec<crate::agent::SessionInfo>),
     DiscoveryDone,
@@ -1239,6 +1243,9 @@ struct Ui {
     live: Option<Config>,
     enhancing: Option<(String, Arc<AtomicBool>)>,
     enhanced: Option<(String, String)>,
+    /// Dictation, and how many recordings were sent off.
+    voice: voice::Voice,
+    voice_n: u64,
     /// Cached workspace file list for `@file` autocomplete.
     files: Vec<String>,
     files_loaded_at: Option<Instant>,
@@ -1378,6 +1385,8 @@ impl Ui {
             live: None,
             enhancing: None,
             enhanced: None,
+            voice: voice::Voice::Off,
+            voice_n: 0,
             files: vec![],
             files_loaded_at: None,
             files_loading: false,
@@ -1853,6 +1862,9 @@ impl Ui {
                 _ => CALM,
             });
         }
+        if !matches!(self.voice, voice::Voice::Off) {
+            consider(ms(if self.reduced_motion { 500 } else { 80 }));
+        }
         if self.workspace.as_ref().is_some_and(|p| !p.is_empty()) {
             consider(ms(750));
         }
@@ -1910,6 +1922,7 @@ impl Ui {
             self.drag(at);
             over = true;
         }
+        over |= self.voice_tick();
         // Teammates' messages and reports, one short line each.
         for n in crate::team::ui_notes() {
             self.note(n);
@@ -2016,6 +2029,7 @@ impl Ui {
             }
             Msg::ImagePasted(Err(e)) => self.note(e),
             Msg::Enhanced(draft, res) => self.enhanced(draft, res),
+            Msg::Heard(n, res) => self.heard(n, res),
             Msg::SessionsLoaded(list) => {
                 self.sessions_loading = false;
                 self.sessions_at = Some(Instant::now());
@@ -2559,6 +2573,14 @@ impl Ui {
         }
 
         self.prewarm();
+        let quiet = matches!(self.voice, voice::Voice::Off);
+        if !quiet && (k.code == KeyCode::Esc || ctrl && k.code == KeyCode::Char('c')) {
+            return self.voice_cancel();
+        }
+        // Enter ends the recording; the words can be checked before they are sent.
+        if matches!(self.voice, voice::Voice::Listening(_)) && k.code == KeyCode::Enter {
+            return self.voice_key();
+        }
         if self.mod_key(k) {
             return;
         }
@@ -2615,6 +2637,7 @@ impl Ui {
             KeyCode::Char('d') if ctrl && !alt && self.input.is_empty() => self.exit(),
             KeyCode::Char('l') if ctrl && !alt => self.wipe = true,
             KeyCode::Char('g') if ctrl && !alt => self.enhance_key(),
+            KeyCode::Char('t') if ctrl && !alt => self.voice_key(),
             KeyCode::Char('o') if ctrl && !alt => self.toggle_expand(),
             // Toggle expanded tool outputs: Ctrl+E when input is empty, or Alt+E anytime.
             KeyCode::Char('e') if (ctrl && !alt && self.input.is_empty()) || (alt && !ctrl) => {
@@ -3481,6 +3504,7 @@ impl Ui {
             "timeline" => self.panel = Some(Panel::Timeline { selected: 0, confirm: false }),
             "status" => self.panel = Some(Panel::Session { top: 0 }),
             "tools" => self.panel = Some(self.tools_panel()),
+            "voice" => self.voice_key(),
             "enhance" => {
                 // The rewrite replaces what's in the composer, so the draft goes there first.
                 self.set_input(arg);
@@ -4197,6 +4221,8 @@ impl Ui {
         let mut rest = String::new();
         if self.enhancing.is_some() {
             rest = format!("{PLUM_FAINT} · {ORCHID}✦ enhancing your prompt…{RST}{PLUM_FAINT} · {RST}{}", quiet("ctrl+g cancel"));
+        } else if let Some((now, keys)) = self.voice_hint() {
+            rest = format!("{PLUM_FAINT} · {RST}{now}{PLUM_FAINT} · {RST}{}", quiet(keys));
         } else if let Some(own) = self.mod_footer() {
             rest = format!("{PLUM_FAINT} · {RST}{}", quiet(&own));
         } else {
@@ -4331,6 +4357,9 @@ impl Ui {
         };
         let mut rows: Vec<String> = vec![];
         let caret;
+        // The microphone sits at the end of the draft's last row, if there's room for both.
+        let (mic, mic_w) = if inner >= 30 { (self.mic(), voice::MIC_W) } else { (String::new(), 0) };
+        let with_mic = |line: String, width: usize| format!("{line}{}{mic}", " ".repeat((inner - mic_w).saturating_sub(width)));
 
         if let Some(exit) = &mut self.leaving {
             let jobs = (self.jobs)();
@@ -4521,26 +4550,29 @@ impl Ui {
             let keys = hints(hint_str, " · ", LAVENDER, PLUM_MUTED);
             rows.push(row(keys, vis(hint_str)));
         } else if self.input.is_empty() {
+            let room = inner - mic_w;
             let hint = trunc(
                 &if self.running { "type ahead; enter queues, ctrl+enter or alt+s sends now".into() } else { mods::placeholder() },
-                inner.saturating_sub(2),
+                room.saturating_sub(2),
             );
-            rows.push(row(format!("{ACCENT}{BOLD}{}{RST} {PLUM_MUTED}{hint}{RST}", mods::prompt()), 2 + vis(&hint)));
+            let line = format!("{ACCENT}{BOLD}{}{RST} {PLUM_MUTED}{hint}{RST}", mods::prompt());
+            rows.push(row(with_mic(line, 2 + vis(&hint)), inner));
             caret = (1, 4);
         } else {
             let max_in = MAX_INPUT_ROWS.min(max_h.saturating_sub(2).max(1));
             let (lines, cr, cc) = wrap_input_chips(
                 &self.input,
                 self.cur,
-                inner.saturating_sub(2).max(1),
+                (inner - mic_w).saturating_sub(2).max(1),
                 &self.pastes,
                 &self.images,
             );
             let first = cr.saturating_sub(max_in - 1).min(lines.len().saturating_sub(max_in));
-            self.composer = (0, first, inner.saturating_sub(2).max(1));
+            self.composer = (0, first, (inner - mic_w).saturating_sub(2).max(1));
+            let last = (first + max_in).min(lines.len()) - 1;
             for (i, l) in lines.iter().enumerate().skip(first).take(max_in) {
                 let lead = if i == 0 { format!("{ACCENT}{BOLD}{}{RST} ", mods::prompt()) } else { "  ".into() };
-                rows.push(row(lead + l, 2 + vis(l)));
+                rows.push(if i == last { row(with_mic(lead + l, 2 + vis(l)), inner) } else { row(lead + l, 2 + vis(l)) });
             }
             caret = (1 + cr - first, 4 + cc);
         }

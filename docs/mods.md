@@ -151,7 +151,7 @@ Tool hooks also run in print mode, in the app and for subagents, and the tool wa
 ### Keys
 
 ```json
-{ "keys": { "f6": "/history:trace src/main.rs", "alt+t": "!cargo test", "ctrl+t": "Explain this to a newcomer: " } }
+{ "keys": { "f6": "/history:trace src/main.rs", "alt+t": "!cargo test", "alt+i": "Explain this to a newcomer: " } }
 ```
 
 A key is `ctrl+` or `alt+` with a character (letters also with `shift+`), or `f1` to `f12`. It runs a slash command, runs a shell command that starts with `!`, or inserts text. These keys win over Atom's own, except `ctrl+c`, `ctrl+d` and the ones terminals can't tell from others (`ctrl+h`, `i`, `j`, `m`, `[`). Your terminal may keep some for itself.
@@ -188,7 +188,7 @@ The model sees the name, here `history-release`, and the description, and loads 
 
 ### Settings
 
-`"settings": {"effort": "high", "reduced_motion": true}` changes defaults. What you saved with `/settings`, flags and environment variables all win over a mod. Mods can't set keys and other secrets, or `auto_accept`, `sandbox`, `mods`, `scratch_dir` and `searx_url`. `/settings` shows your saved values, not those from mods; `/mods` lists which settings a mod brings.
+`"settings": {"effort": "high", "reduced_motion": true}` changes defaults. What you saved with `/settings`, flags and environment variables all win over a mod. Mods can't set keys and other secrets, or `auto_accept`, `sandbox`, `mods`, `scratch_dir`, `searx_url` and `stt_url`. `/settings` shows your saved values, not those from mods; `/mods` lists which settings a mod brings.
 
 ## Trust and updates
 

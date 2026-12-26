@@ -43,6 +43,7 @@ Flags and environment variables win over the file, the file over what mods bring
 - Protocol: `wire`, `threads`, `fallbacks`, `eager_tools`.
 - Looks: `theme`, `reduced_motion`, `expand_thinking`, `expand_tools`.
 - Search: `brave_api_key`, `google_cse_key`, `google_cse_cx`, `tavily_api_key`, `searx_url`.
+- Speech to text (ctrl+t): `stt_url`, `stt_key`, `stt_model`. Without them atom uses a Groq, OpenAI or Mistral key, or the ChatGPT login.
 - Files: `scratch_dir`, an absolute path or `~/…`.
 
 Switches are `true` or `false`, numbers are numbers, the rest strings.

@@ -86,6 +86,9 @@ pub const SETTINGS: &[Setting] = &[
     live("google_cse_cx", Kind::Text, "not set", "web search: Google Programmable Search engine id"),
     live("tavily_api_key", Kind::Secret, "not set", "web search: Tavily API key"),
     live("searx_url", Kind::Text, "not set", "web search: SearXNG URLs, separated by spaces"),
+    live("stt_url", Kind::Text, "found by itself", "speech to text: your own OpenAI-compatible server"),
+    live("stt_key", Kind::Secret, "not set", "speech to text: key for stt_url"),
+    live("stt_model", Kind::Text, "the service's usual one", "speech to text: model"),
     restart("scratch_dir", Kind::Text, "atom's data directory", "folder for scratchpads and other working files"),
 ];
 
