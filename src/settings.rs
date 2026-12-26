@@ -70,7 +70,7 @@ pub const SETTINGS: &[Setting] = &[
     live("output_cap", number(2_000, 200_000), "20000", "characters of tool output the model sees"),
     live("read_lines", number(50, 10_000), "2000", "lines a file read returns by default"),
     live("reminder_every", or_zero(1, 1_000), "20", "tool rounds between reminders of the request (0 = off)"),
-    live("keepalive_min", or_zero(1, 1_440), "0", "minutes to keep the prompt cache warm while idle (0 = off)"),
+    live("keepalive_min", or_zero(1, 1_440), "30", "minutes to keep the prompt cache warm while idle (0 = off)"),
     live("cache_ttl", Kind::Choice(&["default", "5m", "1h"]), "default", "Anthropic prompt cache lifetime"),
     live("cache_retention", Kind::Choice(&["default", "in_memory", "24h"]), "default", "OpenAI prompt cache retention"),
     live("wire", Kind::Choice(&["auto", "responses", "completions"]), "auto", "OpenAI wire protocol"),

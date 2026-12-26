@@ -137,9 +137,9 @@ pub struct Config {
     /// Ask Anthropic models that think by default for readable thinking summaries.
     pub show_thinking: bool,
     /// No explicit budget: derive the compaction point from the model's real
-    /// window, its price, and the 64-80k band.
+    /// window and the price of a re-sent token.
     pub compact_auto: bool,
-    /// Optional ceiling on the derived budget (`0` = the 64-80k band).
+    /// Optional ceiling on the derived budget (`0` = none).
     pub compact_cap: u64,
     /// Web search engines for the search tool (keys and instance URLs).
     pub search: Search,
@@ -592,7 +592,7 @@ fn parse(v: &Value) -> Option<Config> {
         show_thinking: flag("show_thinking", true),
         // Off by default: each ping resends the whole context, which counts
         // against usage limits even when it is a cache hit.
-        keepalive_min: v["keepalive_min"].as_u64().unwrap_or(0),
+        keepalive_min: v["keepalive_min"].as_u64().unwrap_or(30),
         max_tokens: v["max_tokens"].as_u64().unwrap_or(if oa { 0 } else { 32_000 }),
         effort: s("effort"),
         compact_at: explicit.unwrap_or(0),

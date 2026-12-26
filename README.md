@@ -7,13 +7,13 @@ Atom helps you understand a codebase, make changes, and run tests from your term
 **Linux · macOS · FreeBSD · Android (Termux)**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/riz3y0/atom/v0.3.8/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/riz3y0/atom/v0.3.9/install.sh | sh
 ```
 
 **Windows x64 · ARM64 · PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/riz3y0/atom/v0.3.8/install.ps1 | iex
+irm https://raw.githubusercontent.com/riz3y0/atom/v0.3.9/install.ps1 | iex
 ```
 
 Both installers put Atom in `~/.local/bin` (in Termux, `$PREFIX/bin`). If your terminal can’t find `atom`, add that folder to your PATH.

@@ -517,6 +517,11 @@ impl Api {
         });
     }
 
+    /// Requests go to Anthropic itself, not to a compatible endpoint.
+    pub fn official_anthropic(&self) -> bool {
+        !self.cfg.auth.openai_wire() && url_host(&self.cfg.base_url).eq_ignore_ascii_case("api.anthropic.com")
+    }
+
     /// Refresh the prompt cache without generating (`max_tokens: 0`).
     /// The breakpoint goes on the last real message; a placeholder user
     /// turn follows when the conversation ends with the assistant.
@@ -1011,6 +1016,9 @@ impl Api {
                     self.token = None;
                     continue;
                 }
+                // Thinking is tied to everything before it on newer models, and a prune or
+                // a compaction changed that: send the conversation without it.
+                Err(e) if e.starts_with("HTTP 400") && e.contains("different conversation") && drop_thinking(msgs) => continue,
                 // A provider or model that rejects the thinking display: drop it for this model only.
                 Err(e)
                     if e.starts_with("HTTP 400")
@@ -1873,6 +1881,20 @@ fn is_cacheable(b: &Value) -> bool {
         "text" => b["text"].as_str().is_some_and(|t| !t.is_empty()),
         _ => true,
     }
+}
+
+/// Removes all thinking from the conversation; false when there was none.
+fn drop_thinking(msgs: &mut [Value]) -> bool {
+    let mut found = false;
+    for a in msgs.iter_mut().filter_map(|m| m["content"].as_array_mut()) {
+        let n = a.len();
+        a.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
+        found |= a.len() < n;
+        if a.is_empty() && n > 0 {
+            a.push(json!({"type": "text", "text": "(reasoning omitted)"}));
+        }
+    }
+    found
 }
 
 fn mark_at(msgs: &mut [Value], i: usize, on: bool, ttl: Option<&str>) {

@@ -1367,6 +1367,14 @@ pub struct Agent {
     last_api_at: Option<Instant>,
     /// True when a non-empty resumed session is older than the provider cache TTL (cleared on first API reply).
     resumed_cold: bool,
+    /// The same moment by the wall clock: `Instant` stands still while the computer sleeps.
+    last_api_wall: Option<std::time::SystemTime>,
+    /// Size of the last prompt sent (0 = none since the prefix was last rewritten).
+    last_prompt: u64,
+    /// The provider dropped a prefix it should still have had cached.
+    prefix_lost: bool,
+    /// Context left by the last compaction (0 = none yet in this session).
+    handoff: u64,
 }
 
 impl Agent {
@@ -1441,6 +1449,10 @@ impl Agent {
             provider_cached: false,
             last_api_at: None,
             resumed_cold: false,
+            last_api_wall: None,
+            last_prompt: 0,
+            prefix_lost: false,
+            handoff: 0,
         };
         a.apply_limits();
         a.tctx.search = search;
@@ -1569,6 +1581,10 @@ impl Agent {
             provider_cached: false,
             last_api_at: None,
             resumed_cold: false,
+            last_api_wall: None,
+            last_prompt: 0,
+            prefix_lost: false,
+            handoff: 0,
         }
     }
 
@@ -1650,36 +1666,36 @@ impl Agent {
         window
     }
 
-    /// What one re-sent context token really costs, relative to a fresh one:
-    /// the cache discount of this model, blended with the share of the last
-    /// prompt the provider actually served from cache. A provider that charges
-    /// full price (or a cache that keeps missing) weighs 1.0 and gets a much
-    /// smaller budget; a deep discount on a fully cached prompt weighs ~0.1.
+    /// What one re-sent context token costs relative to a fresh one: the cache
+    /// discount of this model, or 1.0 on a provider that bills it in full.
+    /// It ignores the last reply's hit share on purpose: a big read lowers that
+    /// for one round, and compacting then would throw away what was just read.
     fn cache_weight(&self) -> f64 {
-        if !self.provider_cached || self.auto_slim || self.stats.hit < 20 {
+        if !self.provider_cached || self.auto_slim {
             return 1.0;
         }
         let (pin, pcr, _) = crate::api::input_rates(&self.api.cfg.model);
         if pin <= 0.0 {
             return 0.5;
         }
-        let ratio = (pcr / pin).clamp(0.02, 0.6);
-        let h = (self.stats.hit as f64 / 100.0).clamp(0.0, 1.0);
-        // Only the cached share of the prompt gets the discount.
-        (ratio * h + (1.0 - h)).clamp(0.02, 1.0)
+        (pcr / pin).clamp(0.02, 0.6)
+    }
+
+    /// The cached prefix was rewritten or belongs to another model: the next
+    /// reply says nothing about whether the provider keeps its cache.
+    fn forget_prefix(&mut self) {
+        self.last_prompt = 0;
+        self.prefix_lost = false;
     }
 
     /// Where this session compacts, and how much of the tail it keeps verbatim.
     ///
-    /// Auto-compaction used to be a fixed fraction of a fixed cap, which either
-    /// wasted a large model's window or re-sent far more than it had to. The
-    /// trigger is now the point where compacting pays for itself: a compaction
-    /// costs one pass over the whole context (cheap when the provider bills
-    /// cache reads at a fraction) plus the summary it writes, and it pays off
-    /// once the tokens it drops would otherwise be re-sent for a few more
-    /// turns. Cached providers therefore keep a big context, providers that
-    /// charge full price keep a small one, and neither ever approaches the
-    /// model's real window, where a request would be rejected.
+    /// Every re-sent token costs money, but so does a compaction: a pass over
+    /// the context, a summary, a new cache prefix and files read again. Where
+    /// cache reads are cheap the session gets a long run between compactions;
+    /// where every token is billed in full it gets a shorter one. Either way
+    /// there is room left for a batch of reads, both under the model's real
+    /// window and above what the last compaction left behind.
     fn context_plan(&self) -> ContextPlan {
         let window = self.window_tokens();
         let (pin, _, pout) = crate::api::input_rates(&self.api.cfg.model);
@@ -1687,12 +1703,15 @@ impl Agent {
         // Turns a compaction has to pay itself back over, and the summary it writes.
         const HORIZON: f64 = 8.0;
         const SUMMARY: f64 = 3_000.0;
-        // The context a big model is allowed to reach before compacting: 64k on
-        // a provider that bills every re-sent token, 80k where cache reads are
-        // cheap. Past that, the extra cost of a bigger prompt outweighs the
-        // compaction it saves, so the ceiling stays put however large the window.
-        const MIN_BUDGET: u64 = 64_000;
-        const MAX_BUDGET: u64 = 80_000;
+        // Above this many tokens of usable window the budget is priced; below
+        // it the window itself is the limit.
+        const SMALL: u64 = 64_000;
+        // The budget where a re-sent token costs full price, and what a free
+        // one would add to it.
+        const BASE_BUDGET: u64 = 80_000;
+        const CACHED_EXTRA: f64 = 120_000.0;
+        // The least a session gets to work with after a compaction.
+        const ROOM: u64 = 40_000;
         // Keep the newest work verbatim: the files just read, the errors just
         // seen and the exchange in progress are what a summary loses first.
         let tail = (window / 8).clamp(2_000, 24_000).min(window / 4);
@@ -1702,16 +1721,15 @@ impl Agent {
         let mut hard = window * 88 / 100;
         // The smallest point that still leaves room for the tail and a summary.
         let floor = (tail + SUMMARY as u64 + 8_000).min(hard);
-        let mut trigger = if hard <= MIN_BUDGET {
-            // A window too small for the budget band is its own limit.
-            (break_even as u64).max(floor).min(hard)
+        // A single round of reads can add tens of thousands of tokens.
+        let ceiling = window * 3 / 4;
+        let budget = if hard <= SMALL {
+            break_even as u64
         } else {
-            // The band runs from 64k for a token that costs full price to 80k
-            // for one that costs a tenth, in proportion to what a re-sent
-            // token really costs: cheap re-sends buy a longer session.
-            let budget = MIN_BUDGET + ((1.0 - w) * (MAX_BUDGET - MIN_BUDGET) as f64) as u64;
-            budget.min(hard).max(floor)
+            (BASE_BUDGET + ((1.0 - w) * CACHED_EXTRA) as u64).min(ceiling)
         };
+        let room = if self.handoff > 0 { (self.handoff + ROOM).min(ceiling) } else { 0 };
+        let mut trigger = budget.max(room).max(floor).min(hard);
         if self.api.cfg.compact_cap > 0 {
             hard = hard.min(self.api.cfg.compact_cap);
             trigger = trigger.min(hard);
@@ -1871,7 +1889,10 @@ impl Agent {
         self.auto_slim = false;
         self.provider_cached = false;
         self.last_api_at = None;
+        self.last_api_wall = None;
         self.resumed_cold = false;
+        self.forget_prefix();
+        self.handoff = 0;
         cancel_bg_subagents();
         drain_sub_usage();
         self.tctx.reset_session();
@@ -2009,7 +2030,10 @@ impl Agent {
         self.auto_slim = false;
         self.provider_cached = false;
         self.last_api_at = None;
+        self.last_api_wall = None;
         self.resumed_cold = false;
+        self.forget_prefix();
+        self.handoff = 0;
         cancel_bg_subagents();
         drain_sub_usage();
         self.tctx.reset_session();
@@ -2114,6 +2138,8 @@ impl Agent {
             Value::Array(a) => a,
             _ => vec![],
         };
+        self.forget_prefix();
+        self.handoff = 0;
         self.resumed_cold = !self.msgs.is_empty()
             && state_mtime
                 .and_then(|t| t.elapsed().ok())
@@ -2493,7 +2519,38 @@ impl Agent {
     }
 
     fn can_ping(&self) -> bool {
-        !(self.msgs.is_empty() || self.ping_off || self.api.cfg.auth.openai_wire())
+        !(self.msgs.is_empty() || self.ping_off || self.api.cfg.auth.openai_wire() || self.cache_cold()) && self.ping_pays()
+    }
+
+    /// Whether a ping costs less than the rewrite it prevents. Someone who set
+    /// `keepalive_min` decided that already; by default only a real context in
+    /// Anthropic's own cache is kept warm, at a tenth of its price or less.
+    fn ping_pays(&self) -> bool {
+        // An hour's cache needs no ping until shortly before it runs out.
+        if self.cache_ttl_secs() > 3000 && self.idle_secs().is_some_and(|s| s < 3000) {
+            return false;
+        }
+        self.api.cfg.raw["keepalive_min"].is_u64()
+            || (self.api.official_anthropic() && self.provider_cached && self.stats.ctx >= 20_000)
+    }
+
+    /// Seconds since the provider last answered, time asleep included.
+    fn idle_secs(&self) -> Option<u64> {
+        let awake = self.last_api_at.map(|t| t.elapsed().as_secs());
+        let wall = self.last_api_wall.and_then(|t| t.elapsed().ok()).map(|d| d.as_secs());
+        awake.max(wall)
+    }
+
+    /// The provider's cache has run out: the next request pays for the whole
+    /// prompt again, so this is when a prune is free and a ping is not.
+    fn cache_cold(&self) -> bool {
+        self.resumed_cold || self.idle_secs().is_some_and(|s| s >= self.cache_ttl_secs())
+    }
+
+    fn answered(&mut self) {
+        self.last_api_at = Some(Instant::now());
+        self.last_api_wall = Some(std::time::SystemTime::now());
+        self.resumed_cold = false;
     }
 
     pub fn ping(&mut self, emit: Emit) {
@@ -2503,13 +2560,14 @@ impl Agent {
         let system = self.request_system();
         match self.api.ping(&system, &self.tools, &mut self.msgs) {
             Ok(u) => {
-                self.last_api_at = Some(Instant::now());
-                self.resumed_cold = false;
+                self.answered();
                 if u.prompt() > 0 || u.output > 0 {
                     self.add_usage(&u);
                     emit(Ev::Stats(self.stats()));
                 }
             }
+            // Offline, overloaded or rate limited: that passes.
+            Err(e) if !e.starts_with("HTTP 4") || e.starts_with("HTTP 429") => {}
             Err(e) => {
                 self.ping_off = true;
                 emit(Ev::Info(format!("cache keep-alive disabled: {e}")));
@@ -2847,7 +2905,9 @@ impl Agent {
             self.auto_slim = false;
             self.provider_cached = false;
             self.last_api_at = None;
+        self.last_api_wall = None;
             self.resumed_cold = false;
+            self.forget_prefix();
         } else if plain != self.api.cfg.model {
             if let Some(orig) = self.adaptive_saved.take() {
                 self.api.cfg.effort = orig;
@@ -2905,7 +2965,9 @@ impl Agent {
         self.auto_slim = false;
         self.provider_cached = false;
         self.last_api_at = None;
+        self.last_api_wall = None;
         self.resumed_cold = false;
+        self.forget_prefix();
         if !self.cli_slim {
             self.context_mode = normalize_context_mode(c.context_mode()).to_string();
         }
@@ -3780,6 +3842,7 @@ impl Agent {
         let real_before = self.stats.ctx.max(est_before);
         self.stats.ctx = (real_before as u128 * est_after as u128 / est_before.max(1) as u128) as u64;
         self.api.reset_thread();
+        self.forget_prefix();
         saved_tokens
     }
 
@@ -3787,9 +3850,7 @@ impl Agent {
         if self.context_mode == "cache" || self.msgs.is_empty() {
             return;
         }
-        let cache_ttl_secs = self.cache_ttl_secs();
-        let cache_cold = self.resumed_cold
-            || self.last_api_at.is_some_and(|t| t.elapsed().as_secs() >= cache_ttl_secs);
+        let cache_cold = self.cache_cold();
         let plan = plan_micro_prune(&self.msgs, &self.tctx.cwd, Keep::ROUTINE, self.keep_tool_reasoning());
         let prunable = plan.saved_tokens();
         if prunable == 0 { return; }
@@ -3812,11 +3873,10 @@ impl Agent {
             // `auto` that has flipped itself on for an uncached provider.
             eager()
         } else {
-            // `auto` on a cached provider: decide every turn from the cache
-            // share the provider just reported, so a degraded prefix is
-            // reclaimed the moment it stops paying instead of waiting for a
-            // batch to pile up.
-            let warm = !cache_cold && self.provider_cached && self.stats.hit >= 90;
+            // `auto` on a cached provider: decide every turn from whether the
+            // last request still found its prefix. New output lowers the hit
+            // share without hurting the cache, so the share itself says little.
+            let warm = !cache_cold && self.provider_cached && !self.prefix_lost;
             let measured = cache_cold || self.provider_cached || self.stats.hit > 0;
             if warm {
                 // Still served from cache: any drop here is re-sent uncached on
@@ -3842,10 +3902,21 @@ impl Agent {
         if self.context_mode == "cache" || self.msgs.is_empty() {
             return;
         }
-        let mut total_saved = self.micro_prune(4);
-        if self.stats.ctx > self.effective_compact_at() {
-            total_saved = total_saved.saturating_add(self.micro_prune(2));
-        }
+        // A prune rewrites the cached prefix, so it has to buy a real stretch of
+        // work. One that lands just under the limit is back here a round later:
+        // compact at once instead, from the full and still cached context.
+        // With the cache gone there is no prefix to lose: any prune that fits will do.
+        let limit = self.effective_compact_at();
+        let est = self.estimate_tokens().max(1);
+        let fixed = est - self.msgs.iter().map(estimate_msg_tokens).sum::<u64>().min(est);
+        let target = if self.cache_cold() { limit } else { limit - limit.saturating_sub(fixed) / 4 };
+        let real = self.stats.ctx.max(est);
+        let plan = [4, 2].into_iter().find_map(|keep| {
+            let plan = plan_micro_prune(&self.msgs, &self.tctx.cwd, Keep::last(keep), self.keep_tool_reasoning());
+            let left = real as u128 * est.saturating_sub(plan.saved_tokens()) as u128 / est as u128;
+            (left <= target as u128).then_some(plan)
+        });
+        let total_saved = plan.map_or(0, |p| self.apply_prune(p));
         if total_saved > 0 {
             self.save_or_emit(emit);
             emit(Ev::Stats(self.stats()));
@@ -3856,10 +3927,11 @@ impl Agent {
     }
 
     fn record_usage(&mut self, u: &Usage, emit: Emit) {
-        let prev_api_at = self.last_api_at;
-        let was_resumed_cold = self.resumed_cold;
-        self.last_api_at = Some(Instant::now());
-        self.resumed_cold = false;
+        // A miss after a long pause is only the cache expiring; it is warm again now.
+        let expired = self.cache_cold();
+        self.prefix_lost = !expired && self.last_prompt > 0 && u.cache_read < self.last_prompt * 7 / 10;
+        self.last_prompt = u.prompt();
+        self.answered();
         // Some OpenAI-compatible servers report no usage: estimate accurately.
         self.stats.ctx = if u.prompt() > 0 { u.prompt() + u.output } else { self.estimate_tokens() };
         self.stats.hit = u.cache_read * 100 / u.prompt().max(1);
@@ -3873,8 +3945,7 @@ impl Agent {
                 emit(Ev::State(self.session_state()));
             }
         } else if u.prompt() >= 8_000 && !self.api.is_threaded_active() {
-            let cache_ttl_secs = self.cache_ttl_secs();
-            if was_resumed_cold || prev_api_at.is_some_and(|t| t.elapsed().as_secs() >= cache_ttl_secs) {
+            if expired {
                 self.uncached_streak = 1;
             } else {
                 self.uncached_streak = self.uncached_streak.saturating_add(1);
@@ -4926,6 +4997,8 @@ impl Agent {
             o["exported"] = new_exp.into();
         }
         self.stats.ctx = self.estimate_tokens();
+        self.handoff = self.stats.ctx;
+        self.forget_prefix();
         self.save_or_emit(emit);
         emit(Ev::Stats(self.stats()));
         let kept = if keep < n { format!(" · kept the last {} messages verbatim", n - keep) } else { String::new() };
@@ -7600,41 +7673,43 @@ mod tests {
         a.api.cfg.compact_auto = true;
         // Seen billing cache reads at 10% of input on most of the last prompt.
         a.provider_cached = true;
-        a.stats.hit = 90;
         let cached = a.context_plan();
         assert_eq!(cached.window, 1_000_000);
         assert_eq!(cached.hard, 880_000);
-        // Cache reads at a tenth of input, on 90% of the prompt: the budget is
-        // near the top of the 64-80k band, and a 1M window is not filled just
-        // because it would fit.
-        assert_eq!(cached.trigger, 76_960, "{cached:?}");
+        // Cache reads at a tenth of input buy a long session, but a 1M window
+        // is not filled just because it would fit.
+        assert_eq!(cached.trigger, 188_000, "{cached:?}");
         assert!(cached.tail >= 2_000 && cached.tail <= 24_000, "{cached:?}");
 
         // The same model on a provider that bills every re-sent token in full
         // (no cache hits): the trigger must come down, that is the money saver.
         a.provider_cached = false;
         a.auto_slim = true;
-        a.stats.hit = 0;
         let uncached = a.context_plan();
-        assert_eq!(uncached.trigger, 64_000, "{uncached:?}");
-        // A cache hit rate below 20% counts as uncached too.
+        assert_eq!(uncached.trigger, 80_000, "{uncached:?}");
+        // A big read lowers the hit share for a round: the point must not move.
         a.auto_slim = false;
         a.provider_cached = true;
-        a.stats.hit = 5;
-        assert_eq!(a.context_plan(), uncached);
-        // A fully cached prompt prices a re-sent token at a tenth of input,
-        // and sits just under the top of the band.
-        a.stats.hit = 100;
-        a.provider_cached = true;
-        *a.window_cache.lock().unwrap() = None;
-        let best = a.context_plan();
-        assert_eq!(best.trigger, 78_400, "{best:?}");
-        // However large the window, the band is the ceiling.
+        for hit in [0, 5, 60, 100] {
+            a.stats.hit = hit;
+            assert_eq!(a.context_plan(), cached);
+        }
+        // However large the window, the budget is the ceiling.
         a.models = vec![ModelInfo { id: "m".into(), ctx: Some(10_000_000) }];
         *a.window_cache.lock().unwrap() = None;
-        let huge = a.context_plan();
-        assert_eq!(huge.window, 10_000_000);
-        assert!((64_000..=80_000).contains(&huge.trigger), "{huge:?}");
+        assert_eq!(a.context_plan().trigger, cached.trigger);
+        // A 200k model keeps a quarter of its window for the next reads and the reply.
+        a.models = vec![ModelInfo { id: "m".into(), ctx: Some(200_000) }];
+        *a.window_cache.lock().unwrap() = None;
+        assert_eq!(a.context_plan().trigger, 150_000);
+        // A large handoff still leaves room to work, within the same limit.
+        a.provider_cached = false;
+        a.handoff = 60_000;
+        assert_eq!(a.context_plan().trigger, 100_000);
+        a.handoff = 140_000;
+        assert_eq!(a.context_plan().trigger, 150_000);
+        a.handoff = 0;
+        a.provider_cached = true;
         a.models = vec![ModelInfo { id: "m".into(), ctx: Some(1_000_000) }];
         *a.window_cache.lock().unwrap() = None;
 
@@ -7821,7 +7896,7 @@ mod tests {
         a.api.cfg.compact_auto = true;
         a.api.cfg.compact_at = 0;
         let plan = a.context_plan();
-        assert!((64_000..=80_000).contains(&plan.trigger), "{plan:?}");
+        assert_eq!(plan.trigger, 80_000, "{plan:?}");
         // A conversation far past the trigger, with long exchanges.
         for i in 0..40 {
             a.push("user", vec![text(format!("q{i} {}", "x".repeat(4_000)))]);
@@ -7829,6 +7904,7 @@ mod tests {
         }
         assert!(a.compact(&mut |_| {}));
         // The handoff is a fraction of the budget, not a copy of the session.
+        assert_eq!(a.handoff, a.stats.ctx);
         assert!(a.stats.ctx < plan.trigger / 2, "compacted to {} of {}", a.stats.ctx, plan.trigger);
         // The newest exchange is still verbatim, and the tail is bounded.
         let tail: u64 = a.msgs[1..].iter().map(estimate_msg_tokens).sum();
@@ -10208,7 +10284,7 @@ mod tests {
         assert_eq!(cfg.working_set(), None);
         let mut a = agent(cfg, "auto-slim");
         a.sub = false;
-        // The default mode is cache-aware auto: full compact_at headroom (no 64k clamp!).
+        // The default mode is cache-aware auto: full compact_at headroom (no clamp!).
         assert_eq!(a.context_mode, "auto");
         assert!(!a.slim_active());
         assert_eq!(a.effective_compact_at(), 256_000);
@@ -10495,7 +10571,15 @@ mod tests {
         assert_eq!(a.stats.saved_tokens, saved_before_cache, "cache mode must not prune before compact");
         a.context_mode = "auto".into();
 
-        // Turn starts over budget -> prune_before_compact runs micro_prune(4) then micro_prune(2) -> drops below limit,
+        // A prune that would land just under the limit is not worth a new cache
+        // prefix: nothing is touched, and compaction works from the full context.
+        a.api.cfg.compact_at = base_tokens + 9_000;
+        let full = a.msgs.clone();
+        a.prune_before_compact(&mut |_| {});
+        assert_eq!(a.msgs, full);
+        a.api.cfg.compact_at = base_tokens + 12_000;
+
+        // Turn starts over budget -> prune_before_compact picks the prune that keeps 2 rounds -> well below the limit,
         // so ONLY the normal turn request hits the API (NO compaction LLM request!).
         let mut statuses = vec![];
         a.turn("next step".into(), &mut |e| if let Ev::Status(s) = e { statuses.push(s); });
@@ -10577,6 +10661,62 @@ mod tests {
         assert!(a.stats.ctx >= after * 2 - 2 && a.stats.ctx <= after * 2 + 2, "ctx={} est={after}", a.stats.ctx);
     }
 
+    /// Idle pings keep a live cache alive; they never pay to write a dead one,
+    /// and by default only run where a cache read is known to be cheap.
+    #[test]
+    fn pings_only_when_they_save_a_rewrite() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, _) = mock(|_, _| (200, String::new()));
+        let mut a = agent(cfg, "ping-pays");
+        a.ping_off = false;
+        a.push("user", vec![text("hi".into())]);
+        a.api.cfg.auth = Auth::Claude;
+        a.api.cfg.base_url = "https://api.anthropic.com".into();
+        a.provider_cached = true;
+        a.stats.ctx = 100_000;
+        a.answered();
+        assert!(a.can_ping());
+        // The computer slept: the monotonic clock says seconds, the cache is gone.
+        a.last_api_wall = Some(std::time::SystemTime::now() - Duration::from_secs(600));
+        assert!(!a.can_ping() && a.cache_cold());
+        a.answered();
+        a.stats.ctx = 5_000;
+        assert!(!a.can_ping(), "nothing worth keeping yet");
+        a.stats.ctx = 100_000;
+        a.api.cfg.base_url = "https://proxy.example".into();
+        assert!(!a.can_ping(), "unknown price");
+        a.api.cfg.raw["keepalive_min"] = json!(20);
+        assert!(a.can_ping(), "the user asked for it");
+        a.api.cfg.raw["cache_ttl"] = json!("1h");
+        assert!(!a.can_ping(), "an hour's cache is still fresh");
+    }
+
+    /// Models that tie thinking to what came before it refuse a compacted or
+    /// pruned conversation: the request goes out again without that thinking.
+    #[test]
+    fn thinking_bound_to_an_edited_prefix_is_dropped() {
+        let reply = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":5}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let (mut cfg, bodies) = mock(move |n, _| match n {
+            1 => (400, json!({"type": "error", "error": {"type": "invalid_request_error", "message": "messages.1.content.0: this thinking block is bound to a different conversation"}}).to_string()),
+            _ => (200, reply.into()),
+        });
+        cfg.auth = Auth::Anthropic;
+        cfg.threads = false;
+        let mut a = agent(cfg, "bound-thinking");
+        a.msgs = vec![
+            json!({"role": "user", "content": [text("summary".into())]}),
+            json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "old", "signature": "s"}, text("done".into())]}),
+            json!({"role": "user", "content": [text("next".into())]}),
+        ];
+        let system = a.request_system();
+        let sent = a.api.send(&system, &json!([]), &mut a.msgs, &Arc::default(), &mut |_| {});
+        assert!(sent.is_ok(), "{:?}", sent.err());
+        let b = bodies.lock().unwrap();
+        assert_eq!(b.len(), 2);
+        assert!(!b[1]["messages"].to_string().contains("signature"));
+        assert!(!a.msgs[1].to_string().contains("signature"), "later requests keep the same prefix");
+    }
+
     #[test]
     fn slim_always_prunes_while_auto_follows_the_live_cache() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -10609,7 +10749,10 @@ mod tests {
         //    provider reports a healthy cache hit share.
         a.context_mode = "auto".into();
         a.auto_slim = false;
-        a.stats.hit = 97;
+        let usage = |cache_read, input| Usage { input, cache_read, cache_write: 1, ..Default::default() };
+        a.record_usage(&usage(0, 30_000), &mut |_| {});
+        // A big batch of reads: 40% hit share, yet the whole old prefix was served.
+        a.record_usage(&usage(30_000, 45_000), &mut |_| {});
         for i in 6..14 {
             a.msgs.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": format!("e{i}"), "name": "read", "input": {"path": format!("e{i}.rs")}}]}));
             a.msgs.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("e{i}"), "content": "x".repeat(16_000)}]}));
@@ -10617,9 +10760,9 @@ mod tests {
         a.maybe_micro_prune(&mut |_| {});
         assert_eq!(a.stats.saved_tokens, after_slim, "a warm cache must not be disturbed");
 
-        // 3. The very next reply reports a degraded cache (hit 60%): auto prunes
-        //    on that turn, real time, instead of waiting for a batch to pile up.
-        a.stats.hit = 60;
+        // 3. The very next reply finds most of the prefix gone: auto prunes on
+        //    that turn, real time, instead of waiting for a batch to pile up.
+        a.record_usage(&usage(20_000, 60_000), &mut |_| {});
         a.msgs.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "e14", "name": "read", "input": {"path": "e14.rs"}}]}));
         a.msgs.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e14", "content": "x".repeat(16_000)}]}));
         a.maybe_micro_prune(&mut |_| {});
@@ -10631,7 +10774,8 @@ mod tests {
         let after_degraded = a.stats.saved_tokens;
 
         // 4. Back to a warm cache: the next round's fresh output is kept.
-        a.stats.hit = 96;
+        a.record_usage(&usage(0, 40_000), &mut |_| {});
+        a.record_usage(&usage(40_000, 5_000), &mut |_| {});
         a.msgs.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "e15", "name": "read", "input": {"path": "e15.rs"}}]}));
         a.msgs.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e15", "content": "x".repeat(4_000)}]}));
         a.maybe_micro_prune(&mut |_| {});
