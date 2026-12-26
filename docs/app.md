@@ -15,7 +15,7 @@ Atom itself always runs on a computer. The app is a window onto it:
 
 ## Install
 
-New releases are for Linux only for now. For the other systems, use [0.3.7](https://github.com/riz3y0/atom/releases/tag/v0.3.7). Get these from the [releases page](https://github.com/riz3y0/atom/releases):
+Get these from the [releases page](https://github.com/riz3y0/atom/releases):
 
 | System | File | Notes |
 |---|---|---|

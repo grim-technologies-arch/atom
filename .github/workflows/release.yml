@@ -3,12 +3,12 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Main CI run to publish (can still be running)
+        description: Successful main CI run to publish (can still be running)
         required: true
       version:
         description: Release tag
         required: true
-        default: v0.3.9
+        default: v0.3.10
 
 permissions:
   actions: read
@@ -17,7 +17,7 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 350
     if: github.ref == 'refs/heads/main'
     env:
       GH_TOKEN: ${{ github.token }}
@@ -25,27 +25,22 @@ jobs:
       RUN_ID: ${{ inputs.run_id }}
       TAG: ${{ inputs.version }}
     steps:
-      # Temporary: only Linux is published, so only its jobs have to pass. To publish every platform
-      # again, wait for the whole run (.conclusion == "success") and list all of `kinds` in `files`,
-      # the other apps in `apps`, and set the versions in install.sh and install.ps1.
-      - name: Verify the source and wait for the Linux builds
+      - name: Verify the source and wait for every platform
         run: |
           set -euo pipefail
           [[ "$RUN_ID" =~ ^[0-9]+$ && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           info=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
           jq -e '.path == ".github/workflows/ci.yml" and .head_branch == "main" and .event == "push"' <<< "$info"
           echo "SOURCE=$(jq -r .head_sha <<< "$info")" >> "$GITHUB_ENV"
-          while :; do
-            jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name | test("^(atom|app)-linux-"))]')
-            jq -r '.[] | "\(.name) \(.status) \(.conclusion)"' <<< "$jobs"
-            if jq -e 'any(.[]; .status == "completed" and .conclusion != "success")' <<< "$jobs"; then exit 1; fi
-            if jq -e 'length == 6 and all(.[]; .status == "completed")' <<< "$jobs"; then break; fi
+          while [ "$(jq -r .status <<< "$info")" != completed ]; do
             sleep 25
+            info=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
           done
+          jq -e '.conclusion == "success"' <<< "$info"
       - name: Publish tested binaries and checksums
         run: |
           set -euo pipefail
-          gh run download "$RUN_ID" --dir artifacts --pattern "*tom-linux-*"
+          gh run download "$RUN_ID" --dir artifacts
           # Each binary and what `file` must say about it: Linux builds are static.
           declare -A kinds=(
             [atom-linux-x86_64]='ELF 64-bit .* x86-64, .* static'
@@ -59,14 +54,17 @@ jobs:
             [atom-windows-arm64.exe]='PE32\+ .* (Aarch64|ARM64)'
             [atom-freebsd-x86_64]='ELF 64-bit .* x86-64, .*FreeBSD'
           )
-          files=(atom-linux-x86_64 atom-linux-arm64 atom-linux-armv7 atom-linux-riscv64)
+          files=(atom-linux-x86_64 atom-linux-arm64 atom-linux-armv7 atom-linux-riscv64 atom-android-arm64
+            atom-macos-arm64 atom-macos-x86_64 atom-windows-x86_64.exe atom-windows-arm64.exe atom-freebsd-x86_64)
+          [ "${#files[@]}" = "${#kinds[@]}" ]
           for file in "${files[@]}"; do
             cp "artifacts/$file/$file" "$file"
             test -s "$file"
             file -b "$file" | grep -E "${kinds[$file]}"
           done
-          # The Atom app: desktop bundles with the CLI inside.
-          apps=(Atom-linux-x86_64.tar.gz Atom-linux-arm64.tar.gz)
+          # The Atom app: desktop bundles (with the CLI inside), Android APK, unsigned iOS IPA.
+          apps=(Atom-linux-x86_64.tar.gz Atom-linux-arm64.tar.gz Atom-macos-arm64.zip Atom-macos-x86_64.zip
+            Atom-windows-x86_64.zip Atom-android.apk Atom-ios.ipa)
           for app in "${apps[@]}"; do
             src=$(find artifacts -name "$app" -type f | head -1)
             test -s "$src" && cp "$src" "$app"
@@ -76,8 +74,8 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           for script in install.sh install.ps1; do
             gh api "repos/$GH_REPO/contents/$script?ref=$SOURCE" -H 'Accept: application/vnd.github.raw+json' > "$script"
+            grep -F "${TAG#v}" "$script"
           done
-          grep -F "${TAG#v}" install.sh
           gh release create "$TAG" --target "$SOURCE" --title "Atom $TAG" \
-            --notes "A terminal coding agent, and the Atom app to run and follow its sessions. This release is for Linux only; on macOS, Windows, FreeBSD, Android and iOS, [v0.3.7](https://github.com/$GH_REPO/releases/tag/v0.3.7) is the latest for now. Press F2 for session evidence or Ctrl+R to search prompts. [Install and see demos](https://github.com/$GH_REPO/blob/$TAG/README.md#install). Unsigned binaries with SHA-256 checksums." \
+            --notes "A terminal coding agent for Linux, macOS, Windows, FreeBSD and Android (Termux), and the Atom app for desktop, Android and iOS to run and follow sessions on your computers. Press F2 for session evidence or Ctrl+R to search prompts. [Install and see demos](https://github.com/$GH_REPO/blob/$TAG/README.md#install). Unsigned binaries with SHA-256 checksums." \
             "${files[@]}" SHA256SUMS install.sh install.ps1
