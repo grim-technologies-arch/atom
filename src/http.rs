@@ -291,6 +291,12 @@ impl Socket {
         let expired = e.kind() == io::ErrorKind::WouldBlock || (cfg!(windows) && e.kind() == io::ErrorKind::TimedOut);
         if expired { ureq::Error::Timeout(reason) } else { e.into() }
     }
+    /// macOS refuses socket options with "invalid argument" once the peer has hung up.
+    /// Say what happened, so it is retried like any dropped connection.
+    fn hung_up(e: io::Error) -> ureq::Error {
+        let gone = cfg!(target_os = "macos") && e.kind() == io::ErrorKind::InvalidInput;
+        if gone { io::Error::new(io::ErrorKind::ConnectionReset, "connection reset by peer").into() } else { e.into() }
+    }
 }
 impl Transport for Socket {
     fn buffers(&mut self) -> &mut dyn Buffers {
@@ -300,7 +306,7 @@ impl Transport for Socket {
         let timeout = timeout.for_write();
         let limit = Self::limit(timeout)?;
         if limit != self.limits.1 {
-            self.stream.set_write_timeout(limit)?;
+            self.stream.set_write_timeout(limit).map_err(Self::hung_up)?;
             self.limits.1 = limit;
         }
         LINK.with_borrow(|l| l.as_ref().map_or(Ok(()), |l| l.attach(&self.stream)))?;
@@ -310,7 +316,7 @@ impl Transport for Socket {
         let timeout = timeout.for_read();
         let limit = Self::limit(timeout)?;
         if limit != self.limits.0 {
-            self.stream.set_read_timeout(limit)?;
+            self.stream.set_read_timeout(limit).map_err(Self::hung_up)?;
             self.limits.0 = limit;
         }
         let n = loop {
