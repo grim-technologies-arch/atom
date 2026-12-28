@@ -479,7 +479,7 @@ fn list_mcp() {
     for l in mcp::status() {
         println!("{l}");
     }
-    let (defs, _) = mcp::defs(false);
+    let (defs, _) = mcp::defs(false, false);
     for d in defs {
         let desc = d["description"].as_str().unwrap_or("").lines().next().unwrap_or("");
         println!("  {}  {}", d["name"].as_str().unwrap_or(""), desc.chars().take(80).collect::<String>());

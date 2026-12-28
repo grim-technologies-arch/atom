@@ -167,6 +167,18 @@ pub fn def() -> Value {
     })
 }
 
+/// The same tool with only what an agent other than main may do.
+pub fn mate_def() -> Value {
+    json!({
+        "name": "agent",
+        "description": "Talk to your team. message {to: main | name | all, text}. status {name?}: who does what. watch {name}: an agent's recent tool calls and changed files. propose {text}: put an idea to a vote; vote {id, approve, text}. Messages to you arrive on their own: never poll.",
+        "input_schema": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["message", "status", "watch", "propose", "vote"]},
+            "name": {"type": "string"}, "to": {"type": "string"}, "text": {"type": "string"}, "id": {"type": "integer"}, "approve": {"type": "boolean"}
+        }, "required": ["action"]},
+    })
+}
+
 pub fn summary(i: &Value) -> String {
     let a = i["action"].as_str().unwrap_or("");
     let who = i["name"].as_str().or(i["to"].as_str()).unwrap_or("");
@@ -264,12 +276,13 @@ fn start(name: &str, prompt: &str, model: &str, effort: &str, fork: bool, sp: Sp
     let cancel = Arc::new(AtomicBool::new(false));
     let mut a = Agent::ephemeral(cfg, sp.ctx.fork_subagent(fork_snap.is_some()), sp.auto.clone(), cancel.clone(), fork_snap);
     let mate = MATE.replace("{name}", &name);
-    // A fork keeps the parent's system prompt (and so its cache); it learns its role in the prompt.
-    let first = if fork_snap.is_some() {
+    // Its role goes in the prompt: the system prompt stays the same for the whole team (or,
+    // for a fork, the parent's), and so does the cache.
+    let first = if let Some(f) = fork_snap {
+        a.slim_fork(f);
         format!("{}\n{mate}\n\n{prompt}", crate::agent::FORK)
     } else {
-        a.system += &format!("\n\n{mate}");
-        prompt.to_string()
+        format!("{prompt}\n\n[{mate}]")
     };
     a.who = name.clone();
     a.fallback = crate::agent::fallback_for(&a.api.cfg, sp.parent.clone());
@@ -326,6 +339,7 @@ impl Drop for ThreadGuard {
 fn work(name: String, tid: u64, mut a: Agent, mut next: Option<String>) {
     let _guard = ThreadGuard { name: name.clone(), tid };
     let cwd = a.cwd().to_path_buf();
+    let spill = a.spill();
     loop {
         let Some(input) = next.take().or_else(|| wait_input(&name, tid)) else { return };
         a.cancel.store(false, Relaxed);
@@ -491,6 +505,7 @@ fn work(name: String, tid: u64, mut a: Agent, mut next: Option<String>) {
             ("", None) => "(no report)".into(),
             (r, None) => r.to_string(),
         };
+        report = crate::agent::capped_report(report, &spill);
         // Its model was rejected and it ran on main's instead: say so, once.
         if let Some(n) = a.fell_back.take() {
             report += &format!("\n{n}");
@@ -725,6 +740,7 @@ fn resume(name: &str, sp: Spawn) -> Result<String, String> {
         mcp: conv["mcp"].as_u64(),
         model: String::new(),
         cache_key: format!("atom-mate-{name}"),
+        weight: 1.0,
     };
     let saved_ctx = conv["ctx"].as_u64().unwrap_or(0);
     m.cancel = Arc::new(AtomicBool::new(false));

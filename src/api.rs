@@ -1829,7 +1829,7 @@ fn post(
 }
 
 /// Models whose thinking is on even when the request omits `thinking`.
-fn thinks_by_default(model: &str) -> bool {
+pub(crate) fn thinks_by_default(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
     [
         "claude-opus-4-6",

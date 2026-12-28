@@ -89,6 +89,8 @@ pub const SETTINGS: &[Setting] = &[
     live("stt_url", Kind::Text, "found by itself", "speech to text: your own OpenAI-compatible server"),
     live("stt_key", Kind::Secret, "not set", "speech to text: key for stt_url"),
     live("stt_model", Kind::Text, "the service's usual one", "speech to text: model"),
+    live("stt_mic", Kind::Text, "the system's default", "speech to text: microphone, by a part of its name"),
+    live("stt_context", Kind::Toggle, "on", "speech to text: use names and the last messages, so words come out right"),
     restart("scratch_dir", Kind::Text, "atom's data directory", "folder for scratchpads and other working files"),
 ];
 

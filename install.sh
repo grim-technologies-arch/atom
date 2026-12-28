@@ -3,7 +3,7 @@
 set -eu
 
 install_atom() (
-    version=v0.3.10
+    version=v0.3.11
     base="https://github.com/riz3y0/atom/releases/download/$version"
     os=$(uname -s)
     case "$(uname -m)" in

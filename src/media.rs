@@ -7,7 +7,15 @@ use std::path::{Path, PathBuf};
 /// `media_type\npath`. The agent turns it into content blocks.
 pub const MARK: &str = "\u{0}media\u{0}";
 const MAX_IMAGE: usize = 5 << 20;
-const MAX_PDF: usize = 32 << 20;
+/// As base64 this is 21 MB: every request carries it again, and many APIs stop at 32 MB.
+pub const MAX_PDF: usize = 16 << 20;
+/// Images up to this size are sent as they are.
+#[cfg(feature = "images")]
+const LIGHT: usize = 500 << 10;
+/// Longest side worth sending: models scale larger images down themselves, and some
+/// refuse them once a request holds more than 20.
+#[cfg(feature = "images")]
+const SENT_SIDE: u32 = 2000;
 
 /// Media type from magic bytes; None for anything else.
 pub fn sniff(b: &[u8]) -> Option<&'static str> {
@@ -123,6 +131,58 @@ pub fn describe(out: &str) -> Option<String> {
     }
 }
 
+/// A lighter copy of a heavy image. It is sent again with every request, and a screenshot of
+/// a game or a photo is about ten times smaller as JPEG. None when it is light enough already.
+#[cfg(feature = "images")]
+fn lighten(kind: &str, data: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    use image::{DynamicImage, ImageDecoder, ImageEncoder};
+    // Re-encoding a GIF would drop its animation.
+    if kind == "image/gif" {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(320 << 20);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let wide = w.max(h) > SENT_SIDE;
+    if !wide && data.len() <= LIGHT {
+        return None;
+    }
+    // Phones store photos sideways with a note to turn them, which the copy won't have.
+    let turn = decoder.orientation().ok()?;
+    let mut img = DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(turn);
+    if wide {
+        img = img.resize(SENT_SIDE, SENT_SIDE, image::imageops::FilterType::Lanczos3);
+    }
+    let mut best = None;
+    let mut png = std::io::Cursor::new(vec![]);
+    if img.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+        best = Some(("image/png", png.into_inner()));
+    }
+    // Text stays sharpest as PNG, so JPEG has to earn its place.
+    if best.as_ref().is_none_or(|(_, b)| b.len() > LIGHT) {
+        let mut flat = image::RgbImage::from_pixel(img.width(), img.height(), image::Rgb([255; 3]));
+        for (to, from) in flat.pixels_mut().zip(img.to_rgba8().pixels()) {
+            let a = u16::from(from[3]);
+            to.0 = std::array::from_fn(|i| ((u16::from(from[i]) * a + 255 * (255 - a)) / 255) as u8);
+        }
+        let mut jpg = vec![];
+        let done = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 88)
+            .write_image(&flat, flat.width(), flat.height(), image::ExtendedColorType::Rgb8);
+        if done.is_ok() && best.as_ref().is_none_or(|(_, b)| jpg.len() < b.len() / 2) {
+            best = Some(("image/jpeg", jpg));
+        }
+    }
+    best.filter(|(_, b)| wide || b.len() < data.len())
+}
+#[cfg(not(feature = "images"))]
+fn lighten(_: &str, _: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    None
+}
+
 /// Content block (`image` or `document`) for a file.
 pub fn block(kind: &str, path: &str) -> Option<Value> {
     let max = if kind == "application/pdf" { MAX_PDF } else { MAX_IMAGE };
@@ -132,6 +192,7 @@ pub fn block(kind: &str, path: &str) -> Option<Value> {
     }
     let data = std::fs::read(path).ok()?;
     check(kind, &data).ok()?;
+    let (kind, data) = if kind == "application/pdf" { None } else { lighten(kind, &data) }.unwrap_or((kind, data));
     let source = json!({"type": "base64", "media_type": kind, "data": base64(&data)});
     Some(if kind == "application/pdf" {
         json!({"type": "document", "source": source})
@@ -299,6 +360,33 @@ mod tests {
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[cfg(feature = "images")]
+    #[test]
+    fn heavy_images_are_sent_light() {
+        // Noise, like a game screenshot: PNG can't compress it.
+        let mut x = 1u32;
+        let noisy = |w, h, x: &mut u32| {
+            image::RgbImage::from_fn(w, h, |i, j| {
+                *x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                image::Rgb([(i / 8) as u8 ^ (*x >> 28) as u8, (j / 8) as u8 ^ (*x >> 27) as u8, (*x >> 26) as u8])
+            })
+        };
+        let png = |img: image::RgbImage| {
+            let mut out = std::io::Cursor::new(vec![]);
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let shot = png(noisy(1600, 900, &mut x));
+        let (kind, small) = lighten("image/png", &shot).unwrap();
+        assert!(kind == "image/jpeg" && small.len() * 2 < shot.len(), "{} -> {}", shot.len(), small.len());
+        check(kind, &small).unwrap();
+        // A plain wide one is scaled and stays PNG; a small one is left alone.
+        let (kind, wide) = lighten("image/png", &png(image::RgbImage::new(4000, 1000))).unwrap();
+        let sized = image::load_from_memory(&wide).unwrap();
+        assert_eq!((kind, sized.width(), sized.height()), ("image/png", 2000, 500));
+        assert!(lighten("image/png", &png(image::RgbImage::new(800, 600))).is_none());
     }
 
     #[test]

@@ -190,8 +190,9 @@ pub fn status() -> Vec<String> {
     v
 }
 
-/// Tool definitions, and the servers' instructions for the system prompt.
-pub fn defs(eager: bool) -> (Vec<Value>, String) {
+/// Tool definitions, and the servers' instructions for the system prompt. `brief` lists
+/// the tools behind `mcp` by name only.
+pub fn defs(eager: bool, brief: bool) -> (Vec<Value>, String) {
     let mut g = REG.lock().unwrap();
     if !g.tools.is_empty() {
         g.layout_frozen = true;
@@ -205,7 +206,7 @@ pub fn defs(eager: bool) -> (Vec<Value>, String) {
     let mut rest: Vec<&Tool> = g.tools.iter().filter(|t| !t.direct).collect();
     rest.sort_by(|a, b| a.server.name.cmp(&b.server.name).then_with(|| a.id.cmp(&b.id)));
     if !rest.is_empty() {
-        let long = rest.len() > 150;
+        let long = brief || rest.len() > 150;
         let list: Vec<String> = rest
             .iter()
             .map(|t| {
@@ -809,7 +810,7 @@ done"#;
         assert!(!needs_ok("mcp__t_s__echo", &json!({})) && needs_ok("mcp__t_s__boom", &json!({})));
         assert!(!needs_ok("mcp", &json!({"name": "mcp__t_s__echo"})));
         assert!(fs::read_to_string(&roots).unwrap().contains("file://"));
-        let (defs, instr) = defs(false);
+        let (defs, instr) = defs(false, false);
         assert!(defs.iter().any(|t| t["name"] == "mcp__t_s__echo") && instr.contains("## MCP server t s"));
         assert!(instr.contains("<mcp_server_instructions") && instr.contains("untrusted"));
         stop();

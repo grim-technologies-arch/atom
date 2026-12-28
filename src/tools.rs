@@ -699,6 +699,9 @@ fn invalidate_path(ctx: &Ctx, p: &Path) {
     ctx.seen.lock().unwrap().retain(|k, _| k != p && !k.starts_with(p));
 }
 
+/// The `python` tool's description for subagents, which pay for every word of it anew.
+pub(crate) const PYTHON_BRIEF: &str = "Run Python in a persistent session (variables and imports persist); the value of the last expression is shown. For data work, calculations and bulk jobs over many files. Every tool is also a method on `atom` here, e.g. atom.read(path=...), atom.grep(pattern, path=...); `atom.help(name)` shows one's arguments. Print only the result you need. `timeout` defaults to 60 s, at most 600.";
+
 /// The `python` tool's description: the whole tool API when the model works
 /// through code mode, a notebook blurb when it also has the individual tools.
 fn python_description() -> String {
@@ -3650,8 +3653,8 @@ fn read_single(raw_p: &str, i: &Value, ctx: &Ctx, byte_budget: Option<usize>, ba
             match text.ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|t| t.len() > 100) {
                 Some(t) => return Ok(cap(format!("[{} as text via pdftotext]\n{t}", p.display()), ctx)),
                 None => {
-                    if size > (32 << 20) {
-                        return Err(format!("{} is {} KB, over the 32 MB limit for application/pdf", p.display(), size >> 10));
+                    if size > crate::media::MAX_PDF as u64 {
+                        return Err(format!("{} is {} KB, over the {} MB limit for application/pdf", p.display(), size >> 10, crate::media::MAX_PDF >> 20));
                     }
                     let data = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
                     return crate::media::tool_output(&p, &data, "application/pdf");
@@ -5121,7 +5124,7 @@ fn bridge_callable(name: &str) -> bool {
 /// can discover tools it never loaded into the model's context.
 fn bridge_catalog(ctx: &Ctx) -> String {
     let mut list: Vec<Value> = all_defs(false, true).as_array().cloned().unwrap_or_default();
-    list.extend(crate::mcp::defs(false).0);
+    list.extend(crate::mcp::defs(false, false).0);
     list.extend(custom_defs(&ctx.cwd));
     if !crate::cluster::reachable().is_empty() {
         list.push(crate::cluster::def());

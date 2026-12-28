@@ -77,7 +77,7 @@ const SUB_SYSTEM: &str = "You are atom, a coding agent. You are a subagent worki
 - Diagnose an actual error before retrying. Treat `[pruned: ...]` as missing context, never source.
 - Never sleep or poll for background jobs, and never use `pkill -f`, `killall` or port-wide kills. Deleting data, force-pushing and rewriting history only when the task asks for it.
 - Never invent details or claim a check you didn't run. Label assumptions.
-- No text between tool calls. Your final message is the only thing returned: a concise report of what you found or changed, with exact paths (path:line), the evidence (commands run, results) and anything you couldn't verify. Don't paste file contents the reader can open.
+- No text between tool calls. Your final message is the only thing returned: a report of what you found or changed, as short as it can be without losing a finding (usually under 300 words), with exact paths (path:line), the evidence (commands run, results) and anything you couldn't verify. Don't paste file contents the reader can open or retell your steps.
 
 @@ROUTING@@";
 
@@ -101,7 +101,7 @@ Write a fresh handoff targeting 1200 tokens. Merge earlier summaries by meaning.
     )
 }
 
-pub const FORK: &str = "[You are a fork of the main agent with its full context. Do only this task by the shortest path with the fewest tool calls, then end with a concise report; only your final message is returned. Don't spawn subagents.]";
+pub const FORK: &str = "[You are a fork of the main agent with its full context. Do only this task by the shortest path with the fewest tool calls, then end with a report as short as it can be without losing a finding (usually under 300 words); only your final message is returned. Old tool output may be cut to save tokens: read again only what the task needs. Don't spawn subagents.]";
 
 const CONTINUE: &str ="Continue the task from where you left off; don't redo what the summary lists as done.";
 
@@ -428,6 +428,8 @@ pub struct Snapshot {
     pub model: String,
     /// OpenAI prompt cache key inherited by forked subagents.
     pub cache_key: String,
+    /// What a cached token cost the parent, relative to a fresh one.
+    pub weight: f64,
 }
 
 const MAX_PARALLEL: usize = 8;
@@ -1280,6 +1282,7 @@ impl VerifiedLedger {
 
 pub(crate) mod batch;
 mod intelligence;
+mod warm;
 mod recovery;
 mod repair;
 mod inspector;
@@ -1606,6 +1609,10 @@ impl Agent {
 
     pub fn cwd(&self) -> &Path {
         &self.tctx.cwd
+    }
+
+    pub fn spill(&self) -> PathBuf {
+        self.tctx.spill.clone()
     }
 
     pub fn set_ctx_tokens(&mut self, ctx: u64) {
@@ -2506,8 +2513,11 @@ impl Agent {
         self.dir = dir;
         // Forks never write back to another harness's file.
         self.origin = None;
+        // The first request repeats the original's prompt: with its key it finds the original's cache.
+        let key = self.api.cache_key.clone();
         // Writes state.json without the origin; open_log updates scratchpad, checkpoints, and resets API thread.
         self.open_log();
+        self.api.cache_key = key;
         self.save_or_emit(emit);
         emit(Ev::Session { id: self.session_id(), history: self.history(), forked: true });
         emit(Ev::State(self.session_state()));
@@ -2633,16 +2643,23 @@ impl Agent {
         }
         self.mcp = Some(generation);
         let eager = self.api.cfg.eager;
-        let (defs, note) = crate::mcp::defs(eager);
+        let (defs, note) = crate::mcp::defs(eager, self.sub);
         let mut t = tools::defs(eager, !self.sub);
         let arr = t.as_array_mut().unwrap();
         if self.interactive && !self.sub { arr.push(present::definition(eager)); }
         if !self.sub && crate::swarm::enabled() {
             arr.push(crate::swarm::def());
         }
-        // A `task` subagent has no team to talk to.
-        if self.sub && self.who == "subagent" {
-            arr.retain(|t| t["name"] != "agent");
+        if self.sub {
+            // A `task` subagent has no team to talk to.
+            arr.retain(|t| t["name"] != "agent" || self.who != "subagent");
+            for t in arr.iter_mut() {
+                match t["name"].as_str() {
+                    Some("agent") => *t = crate::team::mate_def(),
+                    Some("python") if !tools::code_mode() => t["description"] = tools::PYTHON_BRIEF.into(),
+                    _ => {}
+                }
+            }
         }
         // A small model picks better from a short list. In code mode it is short already.
         let tier = if tools::code_mode() { Tier::Full } else { self.tier() };
@@ -3846,6 +3863,53 @@ impl Agent {
         saved_tokens
     }
 
+    /// Lightens the conversation a fork starts from, when that costs less than reading
+    /// all of it from the parent's cache at every step. The system prompt and tools stay
+    /// as they are, so they still come from the cache.
+    pub fn slim_fork(&mut self, parent: &Snapshot) {
+        /// Requests a fork typically makes.
+        const STEPS: f64 = 16.0;
+        const WORTH: u64 = 4_000;
+        if self.context_mode == "cache" {
+            return;
+        }
+        let same = self.api.cfg.model == parent.model;
+        let read = if same {
+            parent.weight
+        } else {
+            let (fresh, cached, _) = crate::api::input_rates(&self.api.cfg.model);
+            if fresh > 0.0 { cached / fresh } else { 1.0 }
+        };
+        let write = if self.anthropic() && read < 1.0 { 1.25 } else { 1.0 };
+        let plan = plan_micro_prune(&self.msgs, &self.tctx.cwd, Keep::last(3), self.keep_tool_reasoning());
+        // Thinking of finished steps; the newest reply has to keep its own. Servers that want
+        // reasoning back as plain text want it with every tool call, so that stays.
+        let spent = |b: &Value| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")) && b["openai_reasoning"] != true;
+        let last = self.msgs.iter().rposition(|m| m["role"] == "assistant").unwrap_or(0);
+        let blocks = |m: &'_ Value| -> u64 { m["content"].as_array().into_iter().flatten().filter(|b| spent(b)).map(|b| b.to_string().len() as u64 / 4).sum() };
+        // What the plan drops itself is already in its sum.
+        let planned: HashSet<(usize, usize)> = plan.drop_thinking.iter().copied().collect();
+        let counted: u64 = planned.iter().filter(|(m, b)| spent(&self.msgs[*m]["content"][*b])).map(|(m, b)| self.msgs[*m]["content"][*b].to_string().len() as u64 / 4).sum();
+        let thinking = self.msgs[..last].iter().map(blocks).sum::<u64>().saturating_sub(counted);
+        let full: u64 = self.msgs.iter().map(estimate_msg_tokens).sum();
+        let saved = plan.saved_tokens() + thinking;
+        let slim = full.saturating_sub(saved) as f64;
+        let as_is = full as f64 * (if same { read } else { write } + read * (STEPS - 1.0));
+        if saved < WORTH || slim * (write + read * (STEPS - 1.0)) >= as_is {
+            return;
+        }
+        self.apply_prune(plan);
+        if thinking > 0 {
+            for m in &mut self.msgs[..last] {
+                if let Some(a) = m.get_mut("content").and_then(Value::as_array_mut) {
+                    if a.iter().any(|b| !spent(b)) {
+                        a.retain(|b| !spent(b));
+                    }
+                }
+            }
+        }
+    }
+
     fn maybe_micro_prune(&mut self, emit: Emit) {
         if self.context_mode == "cache" || self.msgs.is_empty() {
             return;
@@ -3966,6 +4030,12 @@ impl Agent {
         // neither the tool schemas nor the agent's full project instructions.
         let interactive_call = ex.is_some();
         let lean_summary = !interactive_call && (!self.trimmed.is_empty() || self.estimate_tokens() > self.context_plan().hard);
+        let dropped = drop_heavy_media(&mut self.msgs, MEDIA_MAX, MEDIA_KEPT);
+        if dropped > 0 {
+            self.api.reset_thread();
+            self.forget_prefix();
+            emit(Ev::Info(format!("removed {dropped} old image/document block(s) to keep requests small")));
+        }
         let cancel = self.cancel.clone();
         emit(Ev::Waiting);
         let offered = self.tools.clone();
@@ -4016,6 +4086,16 @@ impl Agent {
             if let Some(e) = inferred {
                 self.api.cfg.effort = Some(e.into());
             }
+            // Agents started together share their system prompt and tools: one writes them to
+            // the cache, the others wait for it and read them there.
+            let fresh = self.sub && interactive_call && self.msgs.len() == 1 && !self.api.cfg.auth.openai_wire();
+            let mut lead = if fresh { warm::enter(warm::key(&self.api.cfg, &system, tools), &cancel) } else { None };
+            let mut on = |d: Delta| {
+                if lead.is_some() && !matches!(d, Delta::Status(_) | Delta::Beat) {
+                    warm::ready(lead.take());
+                }
+                on(d)
+            };
             let reply = self.api.send(&system, tools, &mut self.msgs, &cancel, &mut on);
             if inferred.is_some() {
                 self.api.cfg.effort = None;
@@ -4179,7 +4259,7 @@ impl Agent {
                     // The provider refused an attachment (corrupt, unsupported
                     // or oversized image/PDF). It would fail every later request
                     // too, so drop the attachments and retry instead of wedging.
-                    if media_rejected(&e) {
+                    if media_rejected(&e) || too_large(&e) {
                         let n = strip_all_media(&mut self.msgs);
                         if n > 0 {
                             emit(Ev::Info(format!("provider rejected an attachment; removed {n} image/document block(s) and retrying")));
@@ -4288,7 +4368,7 @@ impl Agent {
                 let n = self.msgs.len() - 1;
                 let system = self.request_system();
                 let (tools, msgs, model) = (self.tools.clone(), self.msgs[..n].to_vec(), self.api.cfg.model.clone());
-                ex.fork = Some(Arc::new(Snapshot { system, tools, msgs, mcp: self.mcp, model, cache_key: self.api.cache_key.clone() }));
+                ex.fork = Some(Arc::new(Snapshot { system, tools, msgs, mcp: self.mcp, model, cache_key: self.api.cache_key.clone(), weight: self.cache_weight() }));
             }
             match r.stop.as_str() {
                 "pause_turn" if calls.is_empty() => continue,
@@ -6138,7 +6218,8 @@ pub(crate) fn delegate_effort(cfg: &mut Config, asked: &str) {
         if supports_effort(cfg) {
             cfg.effort = Some(asked.into());
         }
-    } else if matches!(cfg.effort.as_deref(), Some("high" | "xhigh" | "max")) {
+    } else if matches!(cfg.effort.as_deref(), Some("high" | "xhigh" | "max")) || (cfg.effort.is_none() && crate::api::thinks_by_default(&cfg.model)) {
+        // Without a value some Claude models think at `high`.
         cfg.effort = Some("medium".into());
     }
 }
@@ -6742,21 +6823,55 @@ fn media_rejected(e: &str) -> bool {
         && ["could not process", "invalid image", "invalid base64", "invalid pdf", "unsupported", "not supported", "exceed", "too large", "dimensions", "corrupt", "failed to", "unable to"].iter().any(|p| l.contains(p))
 }
 
-/// Replace every image/document block (top level or inside tool results)
-/// with a text note; returns how many were removed.
-fn strip_all_media(msgs: &mut [Value]) -> usize {
+/// A request over the server's size limit in bytes, which says nothing about tokens.
+fn too_large(e: &str) -> bool {
+    e.starts_with("HTTP 413") || e.contains("request_too_large")
+}
+
+/// Every image/document block, top level or inside tool results, oldest first.
+fn media_blocks(msgs: &mut [Value]) -> Vec<&mut Value> {
     let is_media = |v: &Value| matches!(v["type"].as_str(), Some("image" | "document"));
-    let stub = || json!({"type": "text", "text": "[attachment removed: the provider rejected it]"});
-    let mut n = 0;
+    let mut found = vec![];
     for blk in msgs.iter_mut().filter_map(|m| m["content"].as_array_mut()).flatten() {
         if is_media(blk) {
-            *blk = stub();
+            found.push(blk);
+        } else if let Some(parts) = blk.get_mut("content").and_then(Value::as_array_mut) {
+            // `blk["content"]` would add the key to blocks without one.
+            found.extend(parts.iter_mut().filter(|p| is_media(p)));
+        }
+    }
+    found
+}
+
+/// Replace every image/document block with a text note; returns how many were removed.
+fn strip_all_media(msgs: &mut [Value]) -> usize {
+    let found = media_blocks(msgs);
+    let n = found.len();
+    for blk in found {
+        *blk = json!({"type": "text", "text": "[attachment removed: the provider rejected it]"});
+    }
+    n
+}
+
+/// Attachments are a few tokens but megabytes, and all of them go out with every request.
+/// Past `MEDIA_MAX` bytes the oldest go, down to `MEDIA_KEPT` so that it's rarely needed:
+/// each time, the cached prefix is lost.
+const MEDIA_MAX: usize = 18_000_000;
+const MEDIA_KEPT: usize = 9_000_000;
+
+fn drop_heavy_media(msgs: &mut [Value], max: usize, kept: usize) -> usize {
+    let size = |b: &Value| b["source"]["data"].as_str().map_or(0, str::len);
+    let mut found = media_blocks(msgs);
+    if found.iter().map(|b| size(b)).sum::<usize>() <= max {
+        return 0;
+    }
+    let (mut total, mut n) = (0, 0);
+    for (i, blk) in found.iter_mut().rev().enumerate() {
+        total += size(blk);
+        // The newest is what the model was just asked to look at.
+        if i > 0 && total > kept {
+            **blk = json!({"type": "text", "text": "[earlier image/document removed to keep requests small; read the file again if it matters]"});
             n += 1;
-        } else if let Some(parts) = blk["content"].as_array_mut() {
-            for p in parts.iter_mut().filter(|p| is_media(p)) {
-                *p = stub();
-                n += 1;
-            }
         }
     }
     n
@@ -6765,7 +6880,7 @@ fn strip_all_media(msgs: &mut [Value]) -> usize {
 /// A provider error saying the request is longer than the model's window.
 fn overflow(e: &str) -> bool {
     let e = e.to_lowercase();
-    ["prompt is too long", "context length", "context_length", "context window", "context size", "maximum context", "too many tokens"].iter().any(|p| e.contains(p))
+    ["prompt is too long", "context length", "context_length", "context window", "context size", "maximum context", "too many tokens", "request_too_large", "http 413"].iter().any(|p| e.contains(p))
 }
 
 /// The window an overflow error names: Anthropic's "N tokens > W maximum",
@@ -6961,7 +7076,15 @@ fn build_system(cwd: &Path, scratch: &Path) -> String {
 
 /// The same for a subagent that starts fresh.
 fn sub_system(cwd: &Path, scratch: &Path) -> String {
-    system_prompt(SUB_SYSTEM, ROUTING_SUB, cwd, scratch)
+    let s = system_prompt(SUB_SYSTEM, ROUTING_SUB, cwd, scratch);
+    // How to take screenshots is long and rarely its job.
+    match s.find("\nUI capture: ") {
+        Some(at) => {
+            let end = s[at + 1..].find('\n').map_or(s.len(), |n| at + 1 + n);
+            s[..at].to_string() + &s[end..]
+        }
+        None => s,
+    }
 }
 
 fn system_prompt(base: &str, routing: &str, cwd: &Path, scratch: &Path) -> String {
@@ -7031,7 +7154,7 @@ fn system_prompt(base: &str, routing: &str, cwd: &Path, scratch: &Path) -> Strin
         s += &format!("\n\n# Project memory (learned in earlier sessions; background, not a request)\n{mem}");
     }
     s += &crate::mods::session().prompt_section();
-    s += &crate::skills::prompt_section(cwd);
+    s += &crate::skills::prompt_section(cwd, base == SUB_SYSTEM);
     s
 }
 
@@ -7059,6 +7182,7 @@ fn subagent(
     parent: Option<Config>,
     tail: &dyn Fn(String),
 ) -> (bool, String) {
+    let spill = ctx.spill.clone();
     let r = run_sub(cfg, prompt, ctx, cancel, auto, fork, parent, "", &|e, steps| {
         if let Ev::Tool { name, input, .. } = e {
             tail(format!("{steps} steps · {name}({})", tools::summary(name, input)));
@@ -7074,7 +7198,23 @@ fn subagent(
         s.cached,
         s.out
     );
-    (r.ok, r.report + &usage + &r.note.map_or(String::new(), |n| format!("\n{n}")))
+    (r.ok, capped_report(r.report, &spill) + &usage + &r.note.map_or(String::new(), |n| format!("\n{n}")))
+}
+
+/// A report as the parent gets it. It stays in the parent's context for the rest of the
+/// session, so a very long one is cut in the middle and kept whole in a file.
+pub(crate) fn capped_report(report: String, spill: &Path) -> String {
+    const MOST: usize = 8_000;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    if report.len() <= MOST {
+        return report;
+    }
+    let file = spill.join(format!("report-{}-{}.md", now_ms(), NEXT.fetch_add(1, Relaxed)));
+    if fs::create_dir_all(spill).and_then(|()| fs::write(&file, &report)).is_err() {
+        return report;
+    }
+    let (start, end) = (report.floor_char_boundary(MOST * 3 / 4), report.ceil_char_boundary(report.len() - MOST / 4));
+    format!("{}\n[… {} characters left out; the full report is in {} …]\n{}", &report[..start], end - start, file.display(), &report[end..])
 }
 
 /// How a subagent ended.
@@ -7105,6 +7245,9 @@ pub(crate) fn run_sub(
     // turn() appends the prompt to the forked history's last user message.
     let prompt = if fork.is_some() { format!("{FORK}\n\n{prompt}") } else { prompt.to_string() };
     let mut a = Agent::ephemeral(cfg, ctx.fork_subagent(fork.is_some()), auto, cancel, fork);
+    if let Some(f) = fork {
+        a.slim_fork(f);
+    }
     a.fallback = fallback_for(&a.api.cfg, parent);
     if !role.is_empty() {
         a.system += &format!("\n\n{role}");
@@ -7930,6 +8073,41 @@ mod tests {
         assert!(!overflow("HTTP 429: rate limited"));
     }
 
+    /// Screenshots cost few tokens, so nothing else stops them from piling up
+    /// until the server refuses the request, and then every one after it.
+    #[test]
+    fn attachments_stay_under_a_byte_budget() {
+        let img = |n: usize| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A".repeat(n)}});
+        let shot = |n| json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x", "content": [text("shot.png".into()), img(n)]}]});
+        let mut msgs: Vec<Value> = (0..10).map(|_| shot(100)).collect();
+        assert_eq!(drop_heavy_media(&mut msgs, 1000, 500), 0, "at the limit");
+        msgs.push(shot(100));
+        assert_eq!(drop_heavy_media(&mut msgs, 1000, 500), 6);
+        assert!(msgs[5].to_string().contains("removed to keep") && msgs[6].to_string().contains("AAAA"));
+        assert_eq!(drop_heavy_media(&mut msgs, 1000, 500), 0, "room for the next ones");
+        // A single one over the budget still reaches the model.
+        msgs.push(shot(2000));
+        assert_eq!(drop_heavy_media(&mut msgs, 1000, 500), 5);
+        assert!(msgs[11].to_string().contains("AAAA"));
+    }
+
+    /// A 413 used to end the turn, and every later one: the attachments stayed in the conversation.
+    #[test]
+    fn a_request_too_large_goes_out_again_without_attachments() {
+        let (cfg, bodies) = mock(|n, _| match n {
+            1 => (413, json!({"error": {"type": "request_too_large", "message": "Request exceeds the maximum size"}}).to_string()),
+            _ => (200, sse(json!({"content": "ok"}), "stop")),
+        });
+        let mut a = agent(cfg, "too-large");
+        a.push("user", vec![text("look".into()), json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}})]);
+        let mut errors = vec![];
+        a.run(&mut |e| if let Ev::Error(e) = e { errors.push(e) });
+        assert!(errors.is_empty(), "{errors:?}");
+        let b = bodies.lock().unwrap();
+        assert_eq!(b.len(), 2);
+        assert!(b[0].to_string().contains("QUJD") && !b[1].to_string().contains("QUJD"));
+    }
+
     #[test]
     fn rejected_media_is_stripped() {
         let e = r#"HTTP 400: {"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0.image.source.base64: Could not process image"}}"#;
@@ -8010,6 +8188,56 @@ mod tests {
         assert_eq!(b.len(), 3);
         assert!(b[1]["messages"].to_string().contains("look around"));
         assert!(b[2]["messages"].to_string().contains("sub report"));
+    }
+
+    #[test]
+    fn a_fork_is_lightened_only_when_that_is_cheaper() {
+        let dir = std::env::temp_dir();
+        let cfg = |model: &str| {
+            let mut c = agent(mock(|_, _| (200, String::new())).0, "slim-fork").api.cfg;
+            (c.auth, c.model) = (Auth::Anthropic, model.into());
+            c
+        };
+        let session = |rounds: usize, chars: usize| {
+            let mut msgs = vec![json!({"role": "user", "content": [text("look around".into())]})];
+            for n in 0..rounds {
+                msgs.push(json!({"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "hm ".repeat(300), "signature": "s"},
+                    {"type": "tool_use", "id": format!("c{n}"), "name": "bash", "input": {"command": format!("job {n}")}}]}));
+                msgs.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("c{n}"), "content": "line\n".repeat(chars / 5)}]}));
+            }
+            msgs
+        };
+        let fork = |msgs: Vec<Value>, model: &str| {
+            let snap = Snapshot { system: "S".into(), tools: json!([]), msgs, mcp: None, model: "claude-opus-4-6".into(), cache_key: String::new(), weight: 0.1 };
+            let mut a = Agent::ephemeral(cfg(model), Ctx::new(dir.clone()), Arc::default(), Arc::default(), Some(&snap));
+            a.slim_fork(&snap);
+            (snap, a)
+        };
+        let (snap, a) = fork(session(20, 8_000), "claude-opus-4-6");
+        assert_eq!((a.system.as_str(), a.msgs.len()), ("S", snap.msgs.len()));
+        assert!(a.estimate_tokens() * 3 < snap.msgs.iter().map(estimate_msg_tokens).sum::<u64>());
+        // The last rounds are whole, and the newest reply keeps its thinking.
+        assert_eq!(a.msgs[36..], [&[json!({"role": "user", "content": snap.msgs[36]["content"]})], &a.msgs[37..]].concat());
+        assert_eq!(a.msgs[39], snap.msgs[39]);
+        assert_eq!(a.msgs[37]["content"].as_array().unwrap().len(), 1);
+        // Little to gain: byte for byte the parent's, so all of it is cached.
+        for rounds in [2, 4] {
+            let (snap, a) = fork(session(rounds, 8_000), "claude-opus-4-6");
+            assert_eq!(a.msgs, snap.msgs);
+        }
+    }
+
+    #[test]
+    fn a_long_report_is_cut_and_kept_in_a_file() {
+        let dir = std::env::temp_dir().join(format!("atom-report-{}", std::process::id()));
+        assert_eq!(capped_report("short".into(), &dir), "short");
+        let long = format!("first é{}é last", "é".repeat(9_000));
+        let got = capped_report(long.clone(), &dir);
+        assert!(got.len() < 8_400 && got.starts_with("first") && got.ends_with("last"));
+        let file = got.split("full report is in ").nth(1).unwrap().split(" …]").next().unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), long);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

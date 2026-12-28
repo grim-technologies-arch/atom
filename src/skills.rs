@@ -22,7 +22,7 @@ pub struct Skill {
 }
 
 /// Skills that ship inside atom. An installed skill with the same name replaces one.
-const BUNDLED: [&str; 14] = [
+const BUNDLED: [&str; 15] = [
     include_str!("../skills/atom-code/SKILL.md"),
     include_str!("../skills/atom-frontend/SKILL.md"),
     include_str!("../skills/atom-debug/SKILL.md"),
@@ -37,6 +37,7 @@ const BUNDLED: [&str; 14] = [
     include_str!("../skills/atom-plan/SKILL.md"),
     include_str!("../skills/atom-mods/SKILL.md"),
     include_str!("../skills/atom-configure/SKILL.md"),
+    include_str!("../skills/atom-dictation/SKILL.md"),
 ];
 
 /// Suggested skills: (name, GitHub repo, folder in the repo, what it does).
@@ -136,13 +137,23 @@ pub fn all(cwd: &Path) -> Vec<Skill> {
 /// Starts the skills in the system prompt, where they come last.
 pub const HEADER: &str = "\n\n# Skills\nExpert guides for a kind of work. ";
 
+/// When to load one, for the main agent.
+const WHEN: &str = "Before you act on a request, decide which one fits the work it really takes, whatever words it uses, and load it with `skill` in the same response as your first lookups. \"Why is this empty?\" is debugging, \"make it nicer\" on a page is frontend work, \"is this safe to merge?\" is a review. Then follow it.
+- When the work turns into another kind, load that skill then: a feature that uncovers a bug, a fix that needs a test suite, finished work to commit and open as a PR.
+- One skill is usually enough. Load each once; if it is already in the conversation, just follow it.
+- No skill for a question you can answer, a command to run, or a change of a few lines that you already see how to make.
+- Anything about atom itself (settings, dictation, providers, mods, themes, keys) needs its skill first, however small: you don't know atom's options by heart.
+- The user's request and the project's conventions win over a skill.
+";
+
+/// The same for subagents, whose task says what kind of work it is.
+const WHEN_SUB: &str = "If your task is a substantial piece of work of one of these kinds, load that one with `skill` along with your first lookups and follow it. Your task's instructions and the project's conventions win over it.";
+
 /// The system prompt's list of skills: one line each.
-pub fn prompt_section(cwd: &Path) -> String {
+pub fn prompt_section(cwd: &Path, sub: bool) -> String {
     let list = all(cwd);
     let mut s = String::from(HEADER);
-    s.push_str(
-        "When a substantial task matches one, load it with `skill` before you start and follow it: one is usually enough, two at most, each once. Skip them for small or routine changes and questions. The user's request and the project's conventions win over a skill.",
-    );
+    s.push_str(if sub { WHEN_SUB } else { WHEN });
     // atom's own and those of mods always stay on the list, however many are installed.
     let own = list.iter().filter(|k| k.text.is_some()).count();
     for k in list.iter().filter(|k| k.text.is_none()).take(40usize.saturating_sub(own)).chain(list.iter().filter(|k| k.text.is_some())) {
@@ -390,7 +401,7 @@ mod tests {
         fs::create_dir_all(d.join("refs")).unwrap();
         fs::write(d.join("SKILL.md"), "---\nname: tidy\ndescription: keeps code tidy\n---\nDo X.").unwrap();
         fs::write(d.join("refs/more.md"), "more").unwrap();
-        assert!(prompt_section(&cwd).contains("\n- tidy: keeps code tidy"));
+        assert!(prompt_section(&cwd, false).contains("\n- tidy: keeps code tidy"));
         let out = load(&json!({"name": "tidy"}), &cwd).unwrap();
         assert!(out.contains("Do X.") && out.contains("refs/more.md") && !out.contains("description:"), "{out}");
         assert!(load(&json!({"name": "nope"}), &cwd).unwrap_err().contains("tidy"));
@@ -400,7 +411,7 @@ mod tests {
     #[test]
     fn atoms_own_skills_ship_whole_and_an_installed_one_replaces_them() {
         let cwd = std::env::temp_dir().join(format!("atom-skills-own-{}", std::process::id()));
-        let prompt = prompt_section(&cwd);
+        let prompt = prompt_section(&cwd, false);
         for t in BUNDLED {
             let (name, desc) = front(t);
             let name = name.expect("a name");
@@ -418,7 +429,7 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("SKILL.md"), "---\nname: atom-code\ndescription: our own rules\n---\nTabs only.").unwrap();
         assert!(load(&json!({"name": "atom-code"}), &cwd).unwrap().contains("Tabs only."));
-        assert_eq!(prompt_section(&cwd).matches("\n- atom-code:").count(), 1);
+        assert_eq!(prompt_section(&cwd, false).matches("\n- atom-code:").count(), 1);
         let _ = fs::remove_dir_all(&cwd);
     }
 }

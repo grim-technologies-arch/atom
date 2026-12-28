@@ -14,6 +14,7 @@ First find the right place for the change. Prefer the first row that fits.
 | rules for how you work in this project | `AGENTS.md` in the repository |
 | new looks, keys, commands, tools or hooks | a mod: load `atom-mods` |
 | to teach you a way of working | a skill: `.atom/skills/NAME/SKILL.md`, or `atom skills add OWNER/REPO` |
+| dictation set up, or better | load `atom-dictation` |
 | outside tools | `mcp_servers` in `config.json` |
 
 ## Where things are
@@ -43,7 +44,7 @@ Flags and environment variables win over the file, the file over what mods bring
 - Protocol: `wire`, `threads`, `fallbacks`, `eager_tools`.
 - Looks: `theme`, `reduced_motion`, `expand_thinking`, `expand_tools`.
 - Search: `brave_api_key`, `google_cse_key`, `google_cse_cx`, `tavily_api_key`, `searx_url`.
-- Speech to text (ctrl+t): `stt_url`, `stt_key`, `stt_model`. Without them atom uses a Groq, OpenAI or Mistral key, or the ChatGPT login.
+- Speech to text (ctrl+t): `stt_url`, `stt_key`, `stt_model`, `stt_mic`. To set them up load `atom-dictation`. Without them atom uses a Groq or Mistral key, or the Google login (Gemini), never OpenAI or ChatGPT. `stt_context` off sends only the audio.
 - Files: `scratch_dir`, an absolute path or `~/…`.
 
 Switches are `true` or `false`, numbers are numbers, the rest strings.
