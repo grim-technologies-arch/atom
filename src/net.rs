@@ -178,7 +178,7 @@ fn brave(q: &str, n: usize, key: &str) -> Res<Vec<Hit>> {
         .set("Accept", "application/json")
         .call()
         .map_err(|e| format!("brave search: {e}"))?;
-    let v: Value = serde_json::from_reader(r.into_reader()).map_err(|e| format!("brave search: {e}"))?;
+    let v = r.json().map_err(|e| format!("brave search: {e}"))?;
     let s = |r: &Value, k: &str| html_text(r[k].as_str().unwrap_or(""));
     Ok(v["web"]["results"].as_array().into_iter().flatten().take(n).map(|r| (s(r, "title"), s(r, "url"), s(r, "description"))).collect())
 }
@@ -193,7 +193,7 @@ fn get_json(url: &str) -> Res<Value> {
         }
         Err(e) => return Err(e.to_string()),
     };
-    serde_json::from_reader(r.into_reader()).map_err(|e| e.to_string())
+    r.json()
 }
 
 /// Google Programmable Search: 100 free queries a day, key + engine id.
@@ -229,7 +229,7 @@ fn tavily(q: &str, n: usize, key: &str) -> Res<Vec<Hit>> {
         }
         Err(e) => return Err(format!("tavily search: {e}")),
     };
-    let v: Value = serde_json::from_reader(r.into_reader()).map_err(|e| format!("tavily search: {e}"))?;
+    let v = r.json().map_err(|e| format!("tavily search: {e}"))?;
     Ok(tavily_hits(&v, n))
 }
 
@@ -490,7 +490,8 @@ fn entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         o.push_str(&rest[..i]);
         rest = &rest[i..];
-        let c = rest.find(';').filter(|&e| e <= 10).and_then(|e| {
+        // Look no further than an entity is long: a page of `&` would take minutes.
+        let c = rest.bytes().take(11).position(|b| b == b';').and_then(|e| {
             let ent = &rest[1..e];
             let c = match ent {
                 "amp" => Some('&'),
@@ -671,6 +672,15 @@ mod tests {
             <p>Hello &amp; <b>world</b>&#33;</p><script>alert(1)</script>
             <ul><li>one</li><li><a href="https://e.com/a">two</a></li></ul><!-- c --></body></html>"#;
         assert_eq!(html_text(h), "# Title\n\nHello & world!\n\n- one\n- two (https://e.com/a)");
+    }
+
+    #[test]
+    fn a_page_of_ampersands_is_read_quickly() {
+        let page = "&".repeat(MAX_BODY as usize);
+        let t = std::time::Instant::now();
+        assert_eq!(html_text(&page).len(), page.len());
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+        assert_eq!(entities("é&é;&#x41;&hellip;&amp"), "é&é;A…&amp");
     }
 
     #[test]

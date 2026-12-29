@@ -59,13 +59,19 @@ pub fn save(list: &[Computer]) -> Result<(), String> {
     let d = dir();
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     let tmp = d.join("computers.json.tmp");
-    std::fs::write(&tmp, v.to_string()).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
+    write_private(&tmp, v.to_string().as_bytes()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, file()).map_err(|e| e.to_string())
+}
+
+/// Writes a new file only the user can read, from its first byte on.
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    // One left by a crash may have other permissions.
+    let _ = std::fs::remove_file(path);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    std::io::Write::write_all(&mut o.open(path)?, data)
 }
 
 fn settings_file() -> PathBuf {
@@ -107,4 +113,21 @@ pub fn device_name() -> String {
     let _ = std::fs::create_dir_all(dir());
     let _ = std::fs::write(&f, &n);
     n
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn secrets_are_private_even_over_a_stale_file() {
+        let f = std::env::temp_dir().join(format!("atom-app-private-{}", std::process::id()));
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&f, b"new").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        let _ = std::fs::remove_file(&f);
+    }
 }

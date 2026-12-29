@@ -396,6 +396,10 @@ fn main() {
         eprintln!("atom: warning: code mode needs python3 on PATH; continuing with the individual tools");
     }
     let yolo = opts.yolo || settings::on(&cfg.raw, "auto_accept");
+    // Everything is approved from the start, as it always is with -p.
+    if yolo || opts.prompt.is_some() {
+        lsp::trust_all();
+    }
     let res = match opts.prompt {
         Some(p) => agent::print_mode(cfg, p, opts.resume, opts.json),
         None => tui::run(cfg, opts.resume, yolo, opts.pick),

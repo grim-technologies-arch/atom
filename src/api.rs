@@ -1,7 +1,7 @@
 use crate::Res;
 use crate::config::{Auth, Config, antigravity_headers, chatgpt_token, claude_token, google_project, google_token, invalidate_chatgpt_token, invalidate_claude_token, invalidate_google_token, now_ms, url_host};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -540,7 +540,7 @@ impl Api {
             }
             match req.send_string(&body) {
                 Ok(r) => {
-                    let v: Value = serde_json::from_reader(r.into_reader()).map_err(|e| e.to_string())?;
+                    let v = r.json()?;
                     let mut u = Usage::default();
                     read_usage(&v["usage"], &mut u);
                     return Ok(u);
@@ -588,7 +588,7 @@ impl Api {
             }
             match req.call() {
                 Ok(r) => {
-                    v = serde_json::from_reader(r.into_reader()).map_err(|e| e.to_string())?;
+                    v = r.json()?;
                     break;
                 }
                 Err(crate::http::Error::Status(401, r)) if self.cfg.auth == Auth::Claude && attempt == 0 => {
@@ -638,7 +638,7 @@ impl Api {
         let root = b.trim_end_matches('/').trim_end_matches("/v1");
         let get = |path: &str| -> Option<Value> {
             let r = self.http.get(&format!("{root}{path}")).timeout(Duration::from_secs(2)).call().ok()?;
-            serde_json::from_reader(r.into_reader()).ok()
+            r.json().ok()
         };
         if let Some(ps) = get("/api/ps") {
             let loaded = ps["models"].as_array().into_iter().flatten().find(|m| {
@@ -649,7 +649,7 @@ impl Api {
                 return Some(n);
             }
             let r = self.http.post(&format!("{root}/api/show")).timeout(Duration::from_secs(2));
-            let v: Value = serde_json::from_reader(r.send_string(&json!({"model": model}).to_string()).ok()?.into_reader()).ok()?;
+            let v = r.send_string(&json!({"model": model}).to_string()).ok()?.json().ok()?;
             return v["model_info"].as_object()?.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| v.as_u64());
         }
         if let Some(m) = get(&format!("/api/v0/models/{}", pct_encode(model))) {
@@ -1636,6 +1636,9 @@ fn run_stream(
     unreachable!()
 }
 
+/// Far more than any reply; a server that never ends a line or a stream can't fill the memory.
+const MAX_STREAM: u64 = 256 << 20;
+
 /// One streamed request. A thread of its own reads the response, so an interrupt returns at
 /// once even while the server is silent, and leaving closes the connection under that thread.
 /// The outer error is final: `post` has already retried what can fail before a response.
@@ -1656,7 +1659,7 @@ fn stream_once(
             let mut send = |d| drop(tx.send(Wire::D(d)));
             let mut stream = None;
             let res = post(&http, url, headers, body, &link, &mut send).map(|resp| {
-                let r = stream.insert(BufReader::with_capacity(16 << 10, resp.into_reader()));
+                let r = stream.insert(BufReader::with_capacity(16 << 10, resp.into_reader().take(MAX_STREAM)));
                 match proto {
                     Protocol::Anthropic => parse_anthropic(r, &link.gone, &mut send),
                     Protocol::OpenAiChat => parse_openai(r, &link.gone, &mut send),
@@ -2254,7 +2257,8 @@ fn parse_anthropic(mut r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(
                 model = m["model"].as_str().unwrap_or("").into();
                 read_usage(&m["usage"], &mut usage);
             }
-            "content_block_start" if i < 1024 => {
+            // Deltas write into the block, which only an object allows.
+            "content_block_start" if i < 1024 && v["content_block"].is_object() => {
                 let b = v["content_block"].clone();
                 match b["type"].as_str().unwrap_or("") {
                     "text" => on(Delta::TextStart),
@@ -2406,7 +2410,7 @@ impl Api {
         let listed = req
             .call()
             .ok()
-            .and_then(|r| serde_json::from_reader::<_, Value>(r.into_reader()).ok())
+            .and_then(|r| r.json().ok())
             .map(|v| chatgpt_listed(&v))
             .unwrap_or_default();
         if !listed.is_empty() {
@@ -3983,6 +3987,17 @@ data: [DONE]
         assert!(thread_error("HTTP 404: thread expired [thread_not_found]"));
         assert!(!thread_error("HTTP 404: model not found"));
         assert_eq!(api_error(r#"{"error":{"message":"m","details":{"error_code":"thread_not_found"}}}"#), "m [thread_not_found]");
+    }
+
+    #[test]
+    fn a_content_block_that_is_no_object_does_not_panic() {
+        let sse = r#"data: {"type":"content_block_start","index":0,"content_block":"x"}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}
+data: {"type":"content_block_stop","index":0}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+data: {"type":"message_stop"}
+"#;
+        let _ = parse_anthropic(sse.as_bytes(), &AtomicBool::new(false), &mut |_| {});
     }
 
     #[test]

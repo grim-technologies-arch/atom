@@ -19,7 +19,7 @@
   },
   "ui": {
     "status": {
-      "run": "n=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')\n[ \"${n:-0}\" -gt 0 ] && echo \"±$n\"\nexit 0",
+      "run": "n=$(git -c core.fsmonitor=false status --porcelain 2>/dev/null | wc -l | tr -d ' ')\n[ \"${n:-0}\" -gt 0 ] && echo \"±$n\"\nexit 0",
       "every": 10
     }
   }

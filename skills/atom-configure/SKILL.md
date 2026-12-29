@@ -13,7 +13,7 @@ First find the right place for the change. Prefer the first row that fits.
 | a change for this session only | your `settings` tool, `/model`, `/effort`, `/theme`, or a flag such as `--slim` |
 | rules for how you work in this project | `AGENTS.md` in the repository |
 | new looks, keys, commands, tools or hooks | a mod: load `atom-mods` |
-| to teach you a way of working | a skill: `.atom/skills/NAME/SKILL.md`, or `atom skills add OWNER/REPO` |
+| to teach you a way of working | a skill: `.atom/skills/NAME/SKILL.md` (used once the user runs `/skills trust`), or `atom skills add OWNER/REPO` |
 | dictation set up, or better | load `atom-dictation` |
 | outside tools | `mcp_servers` in `config.json` |
 
@@ -43,6 +43,7 @@ Flags and environment variables win over the file, the file over what mods bring
 - Context: `context_mode` (auto, slim, cache), `compact_at`, `compact_cap`, `working_set`, `context_window`, `output_cap`, `read_lines`, `keepalive_min`, `cache_ttl`, `cache_retention`.
 - Protocol: `wire`, `threads`, `fallbacks`, `eager_tools`.
 - Looks: `theme`, `reduced_motion`, `expand_thinking`, `expand_tools`.
+- Discord: `discord` shows the model, tokens and time on the user's Discord profile. It is public, so turn it on only when asked.
 - Search: `brave_api_key`, `google_cse_key`, `google_cse_cx`, `tavily_api_key`, `searx_url`.
 - Speech to text (ctrl+t): `stt_url`, `stt_key`, `stt_model`, `stt_mic`. To set them up load `atom-dictation`. Without them atom uses a Groq or Mistral key, or the Google login (Gemini), never OpenAI or ChatGPT. `stt_context` off sends only the audio.
 - Files: `scratch_dir`, an absolute path or `~/…`.

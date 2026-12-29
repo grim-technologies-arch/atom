@@ -1,14 +1,15 @@
-name: Publish Atom
+name: Draft an Atom release
+# scripts/sign-release.sh then checks, signs and publishes the draft.
 on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Successful main CI run to publish (can still be running)
+        description: Successful main CI run to release (can still be running)
         required: true
       version:
         description: Release tag
         required: true
-        default: v0.3.11
+        default: v0.3.12
 
 permissions:
   actions: read
@@ -37,7 +38,7 @@ jobs:
             info=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
           done
           jq -e '.conclusion == "success"' <<< "$info"
-      - name: Publish tested binaries and checksums
+      - name: Draft a release of the tested binaries
         run: |
           set -euo pipefail
           gh run download "$RUN_ID" --dir artifacts
@@ -76,6 +77,6 @@ jobs:
             gh api "repos/$GH_REPO/contents/$script?ref=$SOURCE" -H 'Accept: application/vnd.github.raw+json' > "$script"
             grep -F "${TAG#v}" "$script"
           done
-          gh release create "$TAG" --target "$SOURCE" --title "Atom $TAG" \
-            --notes "A terminal coding agent for Linux, macOS, Windows, FreeBSD and Android (Termux), and the Atom app for desktop, Android and iOS to run and follow sessions on your computers. Press F2 for session evidence or Ctrl+R to search prompts. [Install and see demos](https://github.com/$GH_REPO/blob/$TAG/README.md#install). Unsigned binaries with SHA-256 checksums." \
+          gh release create "$TAG" --draft --target "$SOURCE" --title "Atom $TAG" \
+            --notes "A terminal coding agent for Linux, macOS, Windows, FreeBSD and Android (Termux), and the Atom app for desktop, Android and iOS to run and follow sessions on your computers. Press F2 for session evidence or Ctrl+R to search prompts. [Install and see demos](https://github.com/$GH_REPO/blob/$TAG/README.md#install). SHA256SUMS is signed with the release key, which 'atom update' and the installers check. This release fixes many security problems: update every paired computer and the app together, since 0.3.12 encrypts what they send and refuses older versions." \
             "${files[@]}" SHA256SUMS install.sh install.ps1

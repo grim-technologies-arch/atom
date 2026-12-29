@@ -81,6 +81,7 @@ pub const SETTINGS: &[Setting] = &[
     live("reduced_motion", Kind::Toggle, "off", "still marks instead of spinners and animations"),
     live("expand_thinking", Kind::Toggle, "off", "show thinking blocks in full (ctrl+o)"),
     live("expand_tools", Kind::Toggle, "off", "show tool output in full (ctrl+e)"),
+    live("discord", Kind::Toggle, "off", "show on Discord that you use atom: model, tokens, time and a link"),
     live("brave_api_key", Kind::Secret, "not set", "web search: Brave Search API key"),
     live("google_cse_key", Kind::Secret, "not set", "web search: Google Programmable Search key"),
     live("google_cse_cx", Kind::Text, "not set", "web search: Google Programmable Search engine id"),

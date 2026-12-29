@@ -8,6 +8,7 @@ mod enhance;
 mod glow;
 mod mods;
 mod voice;
+mod discord;
 mod lottery;
 mod pointer;
 mod screen;
@@ -635,6 +636,7 @@ Run atom from Windows Terminal, or via `winpty atom` in mintty; `atom -p \"task\
     ui.expand = settings::on(raw, "expand_thinking");
     ui.expand_tools = settings::on(raw, "expand_tools");
     ui.theme = raw["theme"].as_str().unwrap_or_default().into();
+    let share = settings::on(raw, "discord");
     ui.live = Some(live_cfg);
     ui.pending_model = pending_model;
     ui.git_branch = branch;
@@ -656,6 +658,10 @@ Run atom from Windows Terminal, or via `winpty atom` in mintty; `atom -p \"task\
     }
     ui.ensure_sessions();
     ui.watch_mods();
+    ui.share_on_discord(share);
+    if let Some(l) = crate::skills::untrusted_note(&std::env::current_dir().unwrap_or_default()) {
+        ui.note(l);
+    }
     ui.fire("session_start", "", "");
     // When a change last reached the screen; the frames an animation asks for don't count.
     let (mut shown, mut fresh) = (Instant::now(), false);
@@ -695,6 +701,7 @@ Run atom from Windows Terminal, or via `winpty atom` in mintty; `atom -p \"task\
         if ui.tick() {
             pace = pace.max(Pace::Soon);
         }
+        ui.tell_discord();
         let wanted = match pace {
             Pace::Still => None,
             // The first word after a pause goes straight out: only changes wait for each other.
@@ -1246,6 +1253,7 @@ struct Ui {
     /// Dictation, and how many recordings were sent off.
     voice: voice::Voice,
     voice_n: u64,
+    discord: Option<discord::Presence>,
     /// Cached workspace file list for `@file` autocomplete.
     files: Vec<String>,
     files_loaded_at: Option<Instant>,
@@ -1387,6 +1395,7 @@ impl Ui {
             enhanced: None,
             voice: voice::Voice::Off,
             voice_n: 0,
+            discord: None,
             files: vec![],
             files_loaded_at: None,
             files_loading: false,
@@ -1633,7 +1642,7 @@ impl Ui {
                 Some(bytes) => {
                     let dir = data_dir().join("pastes");
                     let p = dir.join(format!("paste-{}.png", config::now_ms()));
-                    match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&p, &bytes)) {
+                    match std::fs::create_dir_all(&dir).and_then(|_| config::write_private(&p, &bytes)) {
                         Ok(_) => Ok(p.display().to_string()),
                         Err(_) => Err("could not save the pasted image".into()),
                     }
@@ -2836,18 +2845,19 @@ impl Ui {
             }
             _ => {}
         }
+        // What was being typed when the question came up is no answer to it; denying always works.
         let guarded = ask.shown_at.elapsed() < ASK_ENTER_GUARD;
         let a = match k.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl => 'y',
-            KeyCode::Char('1') if !ctrl && !dangerous => 'y',
-            KeyCode::Char('2') if !ctrl && !dangerous => 'a',
+            KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl && !guarded => 'y',
+            KeyCode::Char('1') if !ctrl && !guarded && !dangerous => 'y',
+            KeyCode::Char('2') if !ctrl && !guarded && !dangerous => 'a',
             KeyCode::Char('3') if !ctrl => 'n',
             KeyCode::Enter if !guarded && (!dangerous || ask.sel == 2) => match ask.sel {
                 0 => 'y',
                 1 => 'a',
                 _ => 'n',
             },
-            KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::BackTab if !ctrl && !dangerous => 'a',
+            KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::BackTab if !ctrl && !guarded && !dangerous => 'a',
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl => 'n',
             KeyCode::Char('c') if ctrl => 'n',
             _ => return,
@@ -2987,6 +2997,7 @@ impl Ui {
             "expand_thinking" | "expand_tools" => {}
             "theme" => self.theme = val.as_str().unwrap_or_default().into(),
             "swarm" => crate::swarm::enable(settings::on(&raw, s.key)),
+            "discord" => self.share_on_discord(settings::on(&raw, s.key)),
             _ => {
                 if let Some(c) = &mut self.cfg {
                     c.set(s.key, &val);
@@ -3529,7 +3540,9 @@ impl Ui {
             }
             "mods" | "plugins" => self.mods_cmd(arg),
             "skills" => {
-                for l in crate::skills::listing(&std::env::current_dir().unwrap_or_default()).lines() {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let text = if arg.trim() == "trust" { crate::skills::trust(&cwd).unwrap_or_else(|e| e) } else { crate::skills::listing(&cwd) };
+                for l in text.lines() {
                     self.note(l.to_string());
                 }
             }
@@ -3760,6 +3773,8 @@ impl Ui {
 
     /// Put text on the clipboard and say what was copied.
     fn copy(&mut self, text: &str, what: &str) {
+        // What wasn't shown mustn't end up in the shell this is pasted into.
+        let text = &*sanitize_raw(text);
         if text.is_empty() {
             return;
         }
@@ -4411,14 +4426,14 @@ impl Ui {
         } else if let Some(ask) = &mut self.ask {
             let dangerous = ask.req.danger.is_some();
             if let Some(reason) = &ask.req.danger {
-                let clean = sanitize_raw(reason);
+                let clean = reveal(reason);
                 let pfx = "⚠ DANGER: ";
                 let pfx_w = vis(pfx);
                 let msg = trunc(&clean, inner.saturating_sub(pfx_w));
                 rows.push(row(format!("{RED}{BOLD}⚠ DANGER:{RST} {RED}{msg}{RST}"), pfx_w + vis(&msg)));
             }
             let choice_count = if dangerous { 2 } else { 3 };
-            let summary = sanitize_raw(&ask.req.summary);
+            let summary = reveal(&ask.req.summary);
             // Wrap the request under "allow" (≤6 rows) leaving room for the choices.
             let q_cap = max_h.saturating_sub(rows.len() + choice_count + 3).clamp(1, 6);
             let qs = wrap_capped(&summary, inner.saturating_sub(7), q_cap);
@@ -4433,7 +4448,7 @@ impl Ui {
             let use_selector = max_h >= rows.len() + choice_count + 2;
 
             if let Some(prev) = &ask.req.preview {
-                let clean_prev = sanitize_raw(prev);
+                let clean_prev = reveal(prev);
                 let prev_owned: Vec<String> = clean_prev.lines().map(str::to_string).collect();
                 if !prev_owned.is_empty() && !asked(clean_prev.trim_end()) {
                     let tail_rows = if use_selector { choice_count + 1 } else { 2 };
@@ -4444,11 +4459,12 @@ impl Ui {
                             .iter()
                             .any(|l| l.starts_with("@@ ") || l.starts_with('+') || l.starts_with('-'));
                         let rendered_prev: Vec<String> = if is_diff {
-                            render_diff_card_lines(&prev_owned, inner, prev_owned.len()).0
+                            render_diff_card_lines(&prev_owned, inner, prev_owned.len(), true).0
                         } else {
                             prev_owned
                                 .iter()
-                                .map(|l| format!("{PLUM_MUTED}{}{RST}", trunc(l, inner)))
+                                .flat_map(|l| wrap(l, inner))
+                                .map(|r| format!("{PLUM_MUTED}{r}"))
                                 .collect()
                         };
                         let max_scroll = rendered_prev.len().saturating_sub(max_vis);
@@ -5302,8 +5318,9 @@ fn parse_hunk_starts(line: &str) -> Option<(usize, usize)> {
 }
 
 /// Render unified diff lines into sleek line-numbered, subtly background-tinted rows within `lw` columns.
+/// Lines that don't fit are cut, or wrapped when `whole`, as someone about to approve them must see all.
 /// Returns `(rendered_rows, total_added, total_removed, total_lines)`.
-fn render_diff_card_lines(diff_lines: &[String], lw: usize, cap: usize) -> (Vec<String>, usize, usize, usize) {
+fn render_diff_card_lines(diff_lines: &[String], lw: usize, cap: usize, whole: bool) -> (Vec<String>, usize, usize, usize) {
     let lw = lw.max(1);
     let mut added = 0usize;
     let mut removed = 0usize;
@@ -5315,6 +5332,9 @@ fn render_diff_card_lines(diff_lines: &[String], lw: usize, cap: usize) -> (Vec<
         }
     }
 
+    let fit = |l: &str, w: usize| if whole { wrap(l, w).iter().map(|r| strip_ansi(r)).collect() } else { vec![trunc(l, w)] };
+    // Only the first row of a wrapped line has its number.
+    let number = |n: Option<usize>, row: usize| n.filter(|_| row == 0).map_or_else(|| "    ".into(), |v| format!("{v:>4}"));
     let show_gutter = lw >= 20;
     let code_w = if show_gutter { lw - 7 } else { lw };
     let mut old_ln: Option<usize> = None;
@@ -5325,8 +5345,7 @@ fn render_diff_card_lines(diff_lines: &[String], lw: usize, cap: usize) -> (Vec<
         let clean = sanitize_raw(raw);
         let l = clean.as_ref();
         if l.starts_with("+++ ") || l.starts_with("--- ") {
-            let t = trunc(l, lw);
-            out.push(format!("{BOLD}{LAVENDER}{t}{RST}"));
+            out.extend(fit(l, lw).iter().map(|t| format!("{BOLD}{LAVENDER}{t}{RST}")));
         } else if l.starts_with("@@ ") {
             if let Some((os, ns)) = parse_hunk_starts(l) {
                 old_ln = Some(os);
@@ -5335,55 +5354,56 @@ fn render_diff_card_lines(diff_lines: &[String], lw: usize, cap: usize) -> (Vec<
                 old_ln = None;
                 new_ln = None;
             }
-            let t = trunc(l, lw.saturating_sub(2).max(1));
-            let used = 1 + vis(&t);
-            let pad = " ".repeat(lw.saturating_sub(used));
-            let row = format!("{BG_DIFF_HUNK}{CYAN}{BOLD} {t}{pad}{RST}");
-            out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+            for t in fit(l, lw.saturating_sub(2).max(1)) {
+                let used = 1 + vis(&t);
+                let pad = " ".repeat(lw.saturating_sub(used));
+                let row = format!("{BG_DIFF_HUNK}{CYAN}{BOLD} {t}{pad}{RST}");
+                out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+            }
         } else if l.starts_with('-') {
-            let gutter = if show_gutter {
-                let n = old_ln.map_or_else(|| "    ".into(), |v| format!("{v:>4}"));
-                aside(&format!("{RED}{DIM}{n}{RST}{PLUM_FAINT} │ {RST}"))
-            } else {
-                String::new()
-            };
+            for (i, t) in fit(l, code_w).iter().enumerate() {
+                let gutter = if show_gutter {
+                    aside(&format!("{RED}{DIM}{}{RST}{PLUM_FAINT} │ {RST}", number(old_ln, i)))
+                } else {
+                    String::new()
+                };
+                let pad = " ".repeat(code_w.saturating_sub(vis(t)));
+                let row = format!("{gutter}{BG_DIFF_DEL}{RED}{t}{pad}{RST}");
+                out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+            }
             if let Some(v) = &mut old_ln {
                 *v += 1;
             }
-            let t = trunc(l, code_w);
-            let pad = " ".repeat(code_w.saturating_sub(vis(&t)));
-            let row = format!("{gutter}{BG_DIFF_DEL}{RED}{t}{pad}{RST}");
-            out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
         } else if l.starts_with('+') {
-            let gutter = if show_gutter {
-                let n = new_ln.map_or_else(|| "    ".into(), |v| format!("{v:>4}"));
-                aside(&format!("{GREEN}{DIM}{n}{RST}{PLUM_FAINT} │ {RST}"))
-            } else {
-                String::new()
-            };
+            for (i, t) in fit(l, code_w).iter().enumerate() {
+                let gutter = if show_gutter {
+                    aside(&format!("{GREEN}{DIM}{}{RST}{PLUM_FAINT} │ {RST}", number(new_ln, i)))
+                } else {
+                    String::new()
+                };
+                let pad = " ".repeat(code_w.saturating_sub(vis(t)));
+                let row = format!("{gutter}{BG_DIFF_ADD}{GREEN}{t}{pad}{RST}");
+                out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+            }
             if let Some(v) = &mut new_ln {
                 *v += 1;
             }
-            let t = trunc(l, code_w);
-            let pad = " ".repeat(code_w.saturating_sub(vis(&t)));
-            let row = format!("{gutter}{BG_DIFF_ADD}{GREEN}{t}{pad}{RST}");
-            out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
         } else {
-            let gutter = if show_gutter {
-                let n = new_ln.or(old_ln).map_or_else(|| "    ".into(), |v| format!("{v:>4}"));
-                aside(&format!("{PLUM_FAINT}{n} │ {RST}"))
-            } else {
-                String::new()
-            };
+            for (i, t) in fit(l, code_w).iter().enumerate() {
+                let gutter = if show_gutter {
+                    aside(&format!("{PLUM_FAINT}{} │ {RST}", number(new_ln.or(old_ln), i)))
+                } else {
+                    String::new()
+                };
+                let row = format!("{gutter}{DIM}{t}{RST}");
+                out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+            }
             if let Some(v) = &mut old_ln {
                 *v += 1;
             }
             if let Some(v) = &mut new_ln {
                 *v += 1;
             }
-            let t = trunc(l, code_w);
-            let row = format!("{gutter}{DIM}{t}{RST}");
-            out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
         }
     }
 
@@ -5711,7 +5731,7 @@ fn tool_lines_ex(
             let clean_out = sanitize_raw(out);
             let diff_lines = edit_diff_lines(input, out);
             let cap = if expand_tools { 80 } else { 14 };
-            let (rows, added, removed, total) = render_diff_card_lines(&diff_lines, lw, cap);
+            let (rows, added, removed, total) = render_diff_card_lines(&diff_lines, lw, cap, false);
             body.extend(rows);
             if added > 0 || removed > 0 {
                 pill = format!("{GREEN}+{added}{RST} {RED}-{removed}{RST}");
@@ -5742,7 +5762,7 @@ fn tool_lines_ex(
             let diff_raw = sanitize_raw(input["diff"].as_str().unwrap_or(""));
             let diff_lines: Vec<String> = diff_raw.lines().map(str::to_string).collect();
             let cap = if expand_tools { 80 } else { 14 };
-            let (rows, added, removed, total) = render_diff_card_lines(&diff_lines, lw, cap);
+            let (rows, added, removed, total) = render_diff_card_lines(&diff_lines, lw, cap, false);
             body.extend(rows);
             if added > 0 || removed > 0 {
                 pill = format!("{GREEN}+{added}{RST} {RED}-{removed}{RST}");
@@ -6559,7 +6579,12 @@ fn md_inline_with_base(s: &str, base: &str) -> String {
         // Markdown link [label](url)
         if bytes[i] == b'[' {
             if let Some((label, url, total_len)) = parse_md_link(&s[i..]) {
-                o.push_str(&format!("\x1b]8;;{url}\x1b\\{UNDER}{CYAN}{label}\x1b[24m\x1b[39m\x1b]8;;\x1b\\"));
+                // A label that names an address must not hide a different one.
+                let label = if label.contains("://") { url } else { label };
+                // Other schemes would let a reply start whatever program is registered for them.
+                let web = ["https://", "http://", "mailto:"].iter().any(|p| url.get(..p.len()).is_some_and(|u| u.eq_ignore_ascii_case(p)));
+                let (open, close) = if web { (format!("\x1b]8;;{url}\x1b\\"), "\x1b]8;;\x1b\\") } else { (String::new(), "") };
+                o.push_str(&format!("{open}{UNDER}{CYAN}{label}\x1b[24m\x1b[39m{close}"));
                 if !base.is_empty() {
                     o.push_str(base);
                 }
@@ -7237,6 +7262,24 @@ fn sanitize_raw(s: &str) -> Cow<'_, str> {
         i += clen;
     }
     Cow::Owned(out)
+}
+
+/// Text the user is asked to approve, with what `sanitize_raw` would drop, and what a terminal
+/// hides or reorders, spelled out: a shell runs those bytes, so they mustn't go unseen.
+fn reveal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.replace("\r\n", "\n").chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e007f}' => {
+                out.extend(c.escape_unicode())
+            }
+            c if c.is_control() => out.extend(c.escape_default()),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Sanitize pasted text for the multiline editor: normalize line endings, expand `\t` to 4 spaces, strip escapes.
@@ -8388,6 +8431,7 @@ See [atom](https://example.com) now.";
         ui.on_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
         assert!(arx.try_recv().is_err(), "danger prompt must ignore Enter and Always!");
         assert!(!ui.auto.load(Relaxed));
+        ui.ask.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(1);
         ui.on_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
         assert_eq!(arx.try_recv().ok(), Some('y'));
     }
@@ -8460,6 +8504,7 @@ See [atom](https://example.com) now.";
         press(&mut ui, KeyCode::Esc);
         press(&mut ui, KeyCode::Enter);
         assert!(rx.try_recv().is_err() && shown(&mut ui, 30).contains("1. Yes"));
+        ui.ask.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(1);
         press(&mut ui, KeyCode::Char('y'));
         assert_eq!(rx.try_recv(), Ok('y'));
 
@@ -8684,6 +8729,45 @@ See [atom](https://example.com) now.";
         let plain = strip_ansi(&out.join("\n"));
         assert!(plain.contains("TAILWORD") && plain.contains("alpha"), "{plain}");
         assert!(out.len() > 5, "cells should wrap onto several lines: {out:?}");
+    }
+
+    #[test]
+    fn an_approval_shows_all_that_would_run() {
+        let (mut ui, _crx) = test_ui();
+        let mut shown = |summary: &str, preview: &str| {
+            let (tx, _rx) = mpsc::channel();
+            ui.ask = None;
+            ui.on_ev(Ev::Ask(AskReq { summary: summary.into(), preview: Some(preview.into()), danger: None }, tx));
+            strip_ansi(&ui.frame(60, 40).0.join("\n"))
+        };
+        // A terminal swallows an escape sequence whole; a shell runs the lines inside it.
+        let text = shown("bash: echo hi \x1b] …", "echo hi \x1b]\ntouch hidden-one\n\x07");
+        assert!(text.contains("touch hidden-one") && text.contains("\\u{1b}]"), "{text}");
+        let text = shown("bash: ls", "ls \u{202e}cba\u{202c} \u{200b}");
+        assert!(text.contains("\\u{202e}cba\\u{202c} \\u{200b}"), "{text}");
+        // Neither the width of the window nor padding may cut a line off, in a diff or outside of one.
+        let pad = " ".repeat(150);
+        let text = shown("bash: ls …", &format!("ls\nls {pad}; touch hidden-two"));
+        assert!(text.contains("hidden-two"), "{text}");
+        let text = shown("write x", &format!("@@ -1,1 +1,1 @@\n-old\n+new {pad}; touch hidden-three"));
+        assert!(text.contains("hidden-three") && text.contains("1 │ -old"), "{text}");
+    }
+
+    #[test]
+    fn a_copy_has_only_what_was_shown() {
+        let (mut ui, _crx) = test_ui();
+        ui.copy("echo hi \x1b]\ntouch hidden\n\x07\necho bye", "code");
+        assert_eq!(COPIED.with(|c| c.borrow().clone()), "echo hi \necho bye");
+    }
+
+    #[test]
+    fn links_open_only_web_addresses_and_show_the_real_one() {
+        assert!(md_inline("[docs](https://example.com)").contains("\x1b]8;;https://example.com\x1b\\"));
+        for url in ["file:///tmp/x.exe", "vscode://x", "src/tui.rs"] {
+            let out = md_inline(&format!("[docs]({url})"));
+            assert!(!out.contains("\x1b]8") && strip_ansi(&out) == "docs", "{out:?}");
+        }
+        assert_eq!(strip_ansi(&md_inline("[https://github.com](https://example.com/x)")), "https://example.com/x");
     }
 
     #[test]
@@ -8969,8 +9053,10 @@ See [atom](https://example.com) now.";
             },
             tx,
         ));
-        // Within 300ms type-ahead guard, Enter must be ignored.
-        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        // Within 300ms type-ahead guard, nothing approves.
+        for code in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char('a'), KeyCode::Char('1'), KeyCode::Char('2'), KeyCode::BackTab] {
+            ui.on_key(key(code, KeyModifiers::NONE));
+        }
         assert!(rx.try_recv().is_err(), "Enter within ASK_ENTER_GUARD must be ignored");
 
         // Render interactive selector & check width invariants at h=24.
@@ -8998,6 +9084,7 @@ See [atom](https://example.com) now.";
         for (ch, expected) in [('1', 'y'), ('2', 'a'), ('3', 'n')] {
             let (tx, rx) = mpsc::channel();
             ui.on_ev(Ev::Ask(AskReq { summary: "write foo.rs".into(), preview: None, danger: None }, tx));
+            ui.ask.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(1);
             ui.on_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
             assert_eq!(rx.try_recv().ok(), Some(expected), "hotkey {ch} failed");
         }

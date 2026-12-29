@@ -8,6 +8,7 @@ use crate::config;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -49,11 +50,109 @@ pub const SUGGESTED: [(&str, &str, &str, &str); 5] = [
     ("caveman", "JuliusBrussee/caveman", "skills/caveman", "terse replies that keep every technical fact"),
 ];
 
-/// Where skills live, first match wins: the project's, then atom's, then Claude Code's.
-fn roots(cwd: &Path) -> Vec<PathBuf> {
-    let mut r = vec![cwd.join(".atom/skills"), cwd.join(".claude/skills"), dir()];
-    r.push(config::home().join(".claude/skills"));
+/// Where the user's own skills live: atom's folder, then Claude Code's.
+fn own_roots() -> [PathBuf; 2] {
+    [dir(), config::home().join(".claude/skills")]
+}
+
+/// Where a project brings its own. In the home folder that is the user's.
+fn project_roots(cwd: &Path) -> Vec<PathBuf> {
+    let own = own_roots().map(|p| fs::canonicalize(&p).unwrap_or(p));
+    let mut r = vec![cwd.join(".atom/skills"), cwd.join(".claude/skills")];
+    r.retain(|p| fs::canonicalize(p).is_ok_and(|p| !own.contains(&p)));
     r
+}
+
+// ---- trust: a repository's skills steer the model, so the user has to accept them first ----
+
+/// {project folder: fingerprint of the skills accepted there}
+fn trust_file() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("atom-trusted-skills-{}.json", std::process::id()));
+    }
+    config::data_dir().join("trusted-skills.json")
+}
+
+fn trust_key(cwd: &Path) -> String {
+    fs::canonicalize(cwd).unwrap_or_else(|_| cwd.into()).to_string_lossy().into_owned()
+}
+
+/// Everything in the project's skill folders, so that a changed skill has to be accepted again.
+fn fingerprint(cwd: &Path) -> String {
+    fn add(d: &Path, top: bool, h: &mut ring::digest::Context) {
+        let Ok(rd) = fs::read_dir(d) else { return };
+        let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            // Linked folders deeper down aren't part of a skill (see `walk`), and can go in circles.
+            let kind = if p.is_file() { "file" } else if p.is_dir() && (top || !p.is_symlink()) { "dir" } else { "other" };
+            h.update(format!("{kind} {} {name}\n", name.len()).as_bytes());
+            match kind {
+                "file" => {
+                    let mut data = vec![];
+                    let whole = fs::File::open(&p).and_then(|f| f.take(MAX_TRUSTED).read_to_end(&mut data));
+                    h.update(format!("{:?} {:?}\n", whole.ok(), p.metadata().map(|m| m.len()).ok()).as_bytes());
+                    h.update(&data);
+                }
+                "dir" => {
+                    add(&p, false, h);
+                    h.update(b"end\n");
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+    for root in project_roots(cwd) {
+        h.update(format!("root {}\n", root.strip_prefix(cwd).unwrap_or(&root).display()).as_bytes());
+        add(&root, true, &mut h);
+    }
+    h.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Bytes of one file that count towards the fingerprint.
+const MAX_TRUSTED: u64 = 4 << 20;
+
+fn is_trusted(cwd: &Path) -> bool {
+    let v: Value = fs::read(trust_file()).ok().and_then(|s| serde_json::from_slice(&s).ok()).unwrap_or_default();
+    v[trust_key(cwd)].as_str().is_some_and(|f| f == fingerprint(cwd))
+}
+
+/// The project's skills that the user hasn't accepted, as they are now.
+fn untrusted(cwd: &Path) -> Vec<Skill> {
+    let found = scan(project_roots(cwd));
+    if found.is_empty() || is_trusted(cwd) { vec![] } else { found }
+}
+
+fn names(list: &[Skill]) -> String {
+    // The names come from the repository and are shown in a terminal.
+    list.iter().map(|k| k.name.chars().filter(|c| !c.is_control()).take(40).collect::<String>()).collect::<Vec<_>>().join(", ")
+}
+
+/// What to tell the user when a session starts in a project whose skills wait for them.
+pub fn untrusted_note(cwd: &Path) -> Option<String> {
+    let list = untrusted(cwd);
+    (!list.is_empty()).then(|| format!("this project brings skills that atom doesn't use until you accept them: {}. Read them, then /skills trust", names(&list)))
+}
+
+/// Accept the project's skills as they are now.
+pub fn trust(cwd: &Path) -> Res<String> {
+    let list = scan(project_roots(cwd));
+    if list.is_empty() {
+        return Err("this project has no skills of its own".into());
+    }
+    let file = trust_file();
+    let mut v = match fs::read(&file) {
+        Ok(s) => serde_json::from_slice(&s).ok().filter(Value::is_object).ok_or_else(|| format!("{} isn't valid JSON", file.display()))?,
+        Err(_) => json!({}),
+    };
+    v[trust_key(cwd)] = fingerprint(cwd).into();
+    if let Some(d) = file.parent() {
+        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    config::write_private(&file, v.to_string().as_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(format!("trusted: {}. They load by name now and are listed to the model in new sessions; atom asks again when they change", names(&list)))
 }
 
 /// atom's own skills folder, where `atom skills add` installs.
@@ -100,8 +199,14 @@ fn body(text: &str) -> &str {
 }
 
 pub fn installed(cwd: &Path) -> Vec<Skill> {
+    let project = if untrusted(cwd).is_empty() { project_roots(cwd) } else { vec![] };
+    scan(project.into_iter().chain(own_roots()))
+}
+
+/// The skills in some folders; of two with one name, the first.
+fn scan(roots: impl IntoIterator<Item = PathBuf>) -> Vec<Skill> {
     let mut out: Vec<Skill> = vec![];
-    for root in roots(cwd) {
+    for root in roots {
         let Ok(rd) = fs::read_dir(&root) else { continue };
         let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join("SKILL.md").is_file()).collect();
         dirs.sort();
@@ -181,6 +286,9 @@ pub fn load(i: &Value, cwd: &Path) -> Res<String> {
     let list = all(cwd);
     // `frontend` is close enough to `atom-frontend`.
     let Some(k) = list.iter().find(|s| s.name == name).or_else(|| list.iter().find(|s| s.name.strip_prefix("atom-").is_some_and(|n| n == name))) else {
+        if untrusted(cwd).iter().any(|s| s.name == name) {
+            return Err(format!("the skill `{name}` comes with this project and the user hasn't accepted it; they can with /skills trust"));
+        }
         return Err(format!("no skill `{name}`; available: {}", list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")));
     };
     if let Some(t) = &k.text {
@@ -211,7 +319,10 @@ fn walk(root: &Path, d: &Path, out: &mut Vec<String>) {
             continue;
         }
         if p.is_dir() {
-            walk(root, &p, out);
+            // Links to folders can lead in circles, or through the whole disk.
+            if !p.is_symlink() {
+                walk(root, &p, out);
+            }
         } else if matches!(p.extension().and_then(|e| e.to_str()), Some("md" | "txt" | "py" | "sh" | "js" | "mjs" | "ts" | "json" | "yaml" | "yml" | "css" | "html")) {
             out.push(p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/"));
         }
@@ -226,6 +337,10 @@ pub fn cli(args: &[String]) -> Res<()> {
             print!("{}", listing(&std::env::current_dir().unwrap_or_default()));
             Ok(())
         }
+        Some("trust") if args.len() == 1 => {
+            println!("{}", trust(&std::env::current_dir().map_err(|e| e.to_string())?)?);
+            Ok(())
+        }
         Some("add") if args.len() > 1 => {
             let picks: Vec<String> = if args[1] == "--suggested" { SUGGESTED.iter().map(|s| s.0.to_string()).collect() } else { args[1..].to_vec() };
             for p in picks {
@@ -237,7 +352,7 @@ pub fn cli(args: &[String]) -> Res<()> {
         }
         Some("remove") if args.len() == 2 => {
             let d = dir().join(&args[1]);
-            if !d.join("SKILL.md").is_file() {
+            if Path::new(&args[1]).file_name() != Some(args[1].as_ref()) || !d.join("SKILL.md").is_file() {
                 return Err(format!("no skill {} in {}", args[1], dir().display()));
             }
             fs::remove_dir_all(&d).map_err(|e| e.to_string())?;
@@ -245,7 +360,7 @@ pub fn cli(args: &[String]) -> Res<()> {
             Ok(())
         }
         Some("search") if args.len() > 1 => search(&args[1..].join(" ")),
-        _ => Err("usage: atom skills [list | add NAME|OWNER/REPO[/PATH]|--suggested | remove NAME | search WORDS]".into()),
+        _ => Err("usage: atom skills [list | trust | add NAME|OWNER/REPO[/PATH]|--suggested | remove NAME | search WORDS]".into()),
     }
 }
 
@@ -261,6 +376,13 @@ pub fn listing(cwd: &Path) -> String {
     for k in &list {
         let d: String = k.desc.chars().take(90).collect();
         s += &format!("{:<20} {d}\n  {}\n", k.name, k.dir.display());
+    }
+    let waiting = untrusted(cwd);
+    if !waiting.is_empty() {
+        s += "\nin this project, not used until you accept them (read them, then atom skills trust or /skills trust):\n";
+        for k in &waiting {
+            s += &format!("{:<20} {}\n", names(std::slice::from_ref(k)), k.dir.join("SKILL.md").display());
+        }
     }
     // A skill may install under its own name (taste-skill is design-taste-frontend): match the source too.
     let from = |k: &Skill, repo: &str| fs::read_to_string(k.dir.join(".source")).is_ok_and(|s| s.starts_with(&format!("https://github.com/{repo} ")));
@@ -287,6 +409,10 @@ fn source(s: &str) -> Res<(String, String)> {
     }
     // github.com/o/r/tree/<branch>/<path>: drop the tree/<branch> part.
     let rest = if parts.get(2) == Some(&"tree") { parts.get(4..).unwrap_or(&[]) } else { &parts[2..] };
+    // The folder is joined to the clone's path and handed to git.
+    if rest.iter().any(|p| matches!(*p, "" | "." | "..") || p.starts_with('-') || p.contains('\\')) {
+        return Err(format!("`{}` isn't a folder of a repository", rest.join("/")));
+    }
     Ok((format!("{}/{}", parts[0], parts[1]), rest.join("/")))
 }
 
@@ -301,7 +427,8 @@ fn git(dir: &Path, args: &[&str]) -> Res<String> {
 /// Fetch only the skill's folder (sparse checkout) and copy it into atom's skills.
 fn install(repo: &str, sub: &str) -> Res<String> {
     let tmp = std::env::temp_dir().join(format!("atom-skill-{}-{}", std::process::id(), config::now_ms()));
-    let _ = fs::remove_dir_all(&tmp);
+    // Fails when it exists, so that no other user can own the folder git writes to.
+    fs::create_dir(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let r = (|| {
         let url = format!("https://github.com/{repo}");
         let o = Command::new("git")
@@ -331,12 +458,20 @@ fn install(repo: &str, sub: &str) -> Res<String> {
                 }
             }
         }
+        let clone = fs::canonicalize(&tmp).map_err(|e| e.to_string())?;
+        if !fs::canonicalize(found.join("SKILL.md")).is_ok_and(|p| p.starts_with(&clone)) {
+            return Err(format!("SKILL.md in github.com/{repo}/{sub} links out of the repository"));
+        }
         let t = fs::read_to_string(found.join("SKILL.md")).map_err(|e| e.to_string())?;
         let fallback = found.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| repo.rsplit('/').next().unwrap_or("skill").to_string());
         let name: String = front(&t).0.unwrap_or(fallback).chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
         let dest = dir().join(&name);
+        // The repository picks the name: it may update its own skill, not replace another.
+        if dest.exists() && !fs::read_to_string(dest.join(".source")).is_ok_and(|s| s.starts_with(&format!("{url} "))) {
+            return Err(format!("a skill {name} from elsewhere is installed; first run: atom skills remove {name}"));
+        }
         let _ = fs::remove_dir_all(&dest);
-        copy(&found, &dest)?;
+        copy(&clone, &found, &dest).inspect_err(|_| drop(fs::remove_dir_all(&dest)))?;
         let sha = git(&tmp, &["rev-parse", "HEAD"]).unwrap_or_default();
         fs::write(dest.join(".source"), format!("https://github.com/{repo} {sub} {sha}\n")).map_err(|e| e.to_string())?;
         Ok(name)
@@ -345,15 +480,19 @@ fn install(repo: &str, sub: &str) -> Res<String> {
     r
 }
 
-fn copy(from: &Path, to: &Path) -> Res<()> {
+/// Copies a folder of the repository cloned to `clone`. Its links must not bring in the user's own files.
+fn copy(clone: &Path, from: &Path, to: &Path) -> Res<()> {
     fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
     for e in fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
         let (p, name) = (e.path(), e.file_name());
         if name == ".git" {
             continue;
         }
+        if p.is_symlink() && (p.is_dir() || !fs::canonicalize(&p).is_ok_and(|t| t.starts_with(clone))) {
+            return Err(format!("{} is a link to a folder or out of the repository", p.strip_prefix(clone).unwrap_or(&p).display()));
+        }
         if p.is_dir() {
-            copy(&p, &to.join(&name))?;
+            copy(clone, &p, &to.join(&name))?;
         } else {
             fs::copy(&p, to.join(&name)).map_err(|e| format!("{}: {e}", p.display()))?;
         }
@@ -392,6 +531,37 @@ mod tests {
         assert_eq!(source("https://github.com/o/r/tree/main/skills/x").unwrap(), ("o/r".into(), "skills/x".into()));
         assert_eq!(source("o/r").unwrap(), ("o/r".into(), String::new()));
         assert!(source("nope").is_err());
+        for bad in ["o/r/../../x", "o/r//etc", "o/r/--stdin"] {
+            assert!(source(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn links_in_a_skill_lead_nowhere() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("atom-skills-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let clone = base.join("clone");
+        fs::create_dir_all(clone.join("s")).unwrap();
+        let clone = fs::canonicalize(clone).unwrap();
+        fs::write(base.join("private.md"), "secret").unwrap();
+        fs::write(clone.join("shared.md"), "shared").unwrap();
+        symlink("../shared.md", clone.join("s/shared.md")).unwrap();
+        copy(&clone, &clone.join("s"), &base.join("ok")).unwrap();
+        assert_eq!(fs::read_to_string(base.join("ok/shared.md")).unwrap(), "shared");
+        // Two links to their own folder double the paths at every level.
+        symlink(".", clone.join("s/a")).unwrap();
+        symlink(".", clone.join("s/b")).unwrap();
+        let mut files = vec![];
+        walk(&clone.join("s"), &clone.join("s"), &mut files);
+        assert_eq!(files, ["shared.md"]);
+        assert!(copy(&clone, &clone.join("s"), &base.join("loop")).is_err());
+        fs::create_dir(clone.join("t")).unwrap();
+        symlink(base.join("private.md"), clone.join("t/x.md")).unwrap();
+        assert!(copy(&clone, &clone.join("t"), &base.join("out")).unwrap_err().contains("t/x.md"));
+        assert!(!base.join("out/x.md").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -401,6 +571,14 @@ mod tests {
         fs::create_dir_all(d.join("refs")).unwrap();
         fs::write(d.join("SKILL.md"), "---\nname: tidy\ndescription: keeps code tidy\n---\nDo X.").unwrap();
         fs::write(d.join("refs/more.md"), "more").unwrap();
+        // Nothing of it reaches the model before the user accepts it, or after it changes.
+        assert!(!prompt_section(&cwd, false).contains("tidy") && untrusted_note(&cwd).unwrap().contains("tidy"));
+        assert!(load(&json!({"name": "tidy"}), &cwd).unwrap_err().contains("/skills trust"));
+        trust(&cwd).unwrap();
+        assert!(untrusted_note(&cwd).is_none());
+        fs::write(d.join("refs/more.md"), "changed").unwrap();
+        assert!(load(&json!({"name": "tidy"}), &cwd).is_err());
+        trust(&cwd).unwrap();
         assert!(prompt_section(&cwd, false).contains("\n- tidy: keeps code tidy"));
         let out = load(&json!({"name": "tidy"}), &cwd).unwrap();
         assert!(out.contains("Do X.") && out.contains("refs/more.md") && !out.contains("description:"), "{out}");
@@ -428,6 +606,8 @@ mod tests {
         let d = cwd.join(".atom/skills/mine");
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("SKILL.md"), "---\nname: atom-code\ndescription: our own rules\n---\nTabs only.").unwrap();
+        assert!(!load(&json!({"name": "atom-code"}), &cwd).unwrap().contains("Tabs only."));
+        trust(&cwd).unwrap();
         assert!(load(&json!({"name": "atom-code"}), &cwd).unwrap().contains("Tabs only."));
         assert_eq!(prompt_section(&cwd, false).matches("\n- atom-code:").count(), 1);
         let _ = fs::remove_dir_all(&cwd);

@@ -134,10 +134,10 @@ For models that emit only one tool call per response, the native `batch` tool ac
 
 The model calls dedicated tools directly: `map` (the whole codebase, a folder or a topic on one page), `read`, `grep`, `glob`, `symbol`, `edit`, `write`, `patch`, `files`, `bash`, `elevate`, `job`, `todo`, `memory`, `fetch`, `search`, `ask`, `task`, `agent`, `make_tool`, `settings`, and `python`.
 
-- **Reading, symbols and edits:** `read` handles files, directories, surgical `symbol:` spans and batched `paths`; a long file ends with an outline of its definitions. `symbol` is a zero-dependency built-in LSP (`definition`, `references`, `hover`, `diagnostics`, `symbols`, `outline`) with a PageRank repo-map fallback. `edit` checks that the file was read and hasn't changed on disk since, and attaches fresh post-edit LSP diagnostics plus cross-file caller impact warnings when a public signature changes.
+- **Reading, symbols and edits:** `read` handles files, directories, surgical `symbol:` spans and batched `paths`; a long file ends with an outline of its definitions. `symbol` is a zero-dependency built-in LSP (`definition`, `references`, `hover`, `diagnostics`, `symbols`, `outline`) with a PageRank repo-map fallback. Language servers that run a project's own code (rust-analyzer, typescript-language-server, zls) start after the first approved edit, or at once with `--yolo`; until then `symbol` uses the built-in index. `edit` checks that the file was read and hasn't changed on disk since, and attaches fresh post-edit LSP diagnostics plus cross-file caller impact warnings when a public signature changes.
 - **Big repositories:** in a project with at least 200 source files or 500 KB of source, the system prompt tells the model to start with `map` instead of opening and searching files, then to read only the line ranges it gives. `map` reads up to 4,000 source files at once. Past that it says how many it left out and names their folders, so the model can map them one at a time.
 - **Running things:** `bash` runs detached, with no terminal and no stdin (anything that reads input sees end of input, so nothing blocks on a prompt; `ask` is the way to ask the user). Long commands move to the background and report when they finish; only a bare `sleep` poll and a command that would kill atom or its own shell are refused. Checking a background job with `job` never blocks: it returns the output printed since your last check plus the status (`running` / `exited`), so the agent can look, decide, and keep working — the job pushes its result when it finishes.
-- **Root:** `elevate` runs a command as root. The first call asks for your password once in a desktop dialog (pkexec) and installs a session `NOPASSWD` rule; every later `elevate` (and any `sudo` inside bash) then runs with no prompt, and the rule is removed when atom exits.
+- **Root:** `elevate` runs a command as root. The first call asks for your password once in a desktop dialog (pkexec) and installs a session `NOPASSWD` rule; every later `elevate` (and any `sudo` inside bash) then runs with no prompt, and the rule is removed when atom exits. If atom is killed, the rule expires after 24 hours (on a sudo that supports `NOTAFTER`).
 - **Python:** a persistent session, like a notebook — variables and imports survive between calls, the value of the last expression is shown, and matplotlib figures come back as images. Every script runs under a real time limit (`timeout`, default 60 s): one that outlives it is interrupted with a `Timeout` error, on Unix the variables it set are usually kept (Windows restarts the interpreter), and the UI never sits on a hung call.
 - **Web, planning, people:** `fetch`, `search`, `todo`, `memory` (persistent per-repo lessons surfaced in context) and `ask`.
 - **Self-tuning and delegation:** `settings` (effort, model, compaction point, output cap, read size, subagent model), `make_tool` (turns a repeated command sequence into a project tool `my_<name>`), `task` (subagent, optionally forked or in the background) and `agent` (teams). Fresh subagents think at `medium` effort at most unless the call asks for more, get a shorter prompt and only the tools they may use, described briefly. Agents that start together share one cached prompt. A fork drops old tool output and thinking from its copy of the conversation when that costs less than re-reading all of it (never with `context_mode` `cache`). Reports over 8,000 characters reach the main agent shortened, with the whole text in a file in the scratchpad.
@@ -149,7 +149,7 @@ The model calls dedicated tools directly: `map` (the whole codebase, a folder or
 `atom --code-mode`, or `"code_mode": true` in `config.json`, gives the model **one** tool — `python` — and every other tool becomes a method on `atom` inside it: `atom.read(path=...)`, `atom.grep(...)`, `atom.edit(...)`, `atom.bash(...)`, `atom.elevate(...)`, `atom.call('mcp__server__tool', ...)`, and `atom.tools()` / `atom.help(name)` to discover the rest. Why: one schema (~8 KB instead of ~16 KB), and one round trip for a whole batch of work — a script chains as many calls as it likes and `print`s only the answer, so file bodies and search dumps never enter the conversation. Intermediate values stay in Python between calls.
 
 - **Parallel:** `atom.parallel({'a': ('read', {'path': 'src/main.rs'}), 'b': ('grep', {'pattern': 'fn x', 'path': 'src'})})` runs the calls at once on threads and returns `{key: output}`; a failing call reports its error and maps to `None`.
-- **Approval:** a script that only reads (`atom.map`/`read`/`grep`/`glob`/`symbol`/`job`/`todo`/`memory` plus printing) runs without a prompt; any script that could change the machine asks once, and that one yes covers every call inside it.
+- **Approval:** a script that only reads (`atom.map`/`read`/`grep`/`glob`/`symbol`/`job`/`todo`/`memory` plus printing) runs without a prompt; any other script, including one that uses variables from an earlier call, asks once, and that one yes covers every call inside it.
 - **Cannot get stuck:** every script has a deadline (the driver interrupts it), nested calls are capped to what is left of that budget and time out on the socket, `python` can't be called from inside `python`, a blocked session errors after a bounded wait instead of waiting forever, and a panicking tool is reported as an error instead of leaving the call spinning. Without `python3` on PATH, atom ignores `--code-mode` with a warning and sends the individual tools.
 
 Independent calls run in parallel; edits to the same file keep their order. When one response makes several calls, the transcript shows them as one row with progress, elapsed time and the first failure, in the order the model made them. A call that has to wait says why, such as "waiting for the edit to parser.rs", and later calls that touch something else start without waiting behind it. Identical searches in one response run once. A read-only call that hits a timeout, rate limit or dropped connection is retried twice before the model sees the error; commands and edits are never replayed. When a file changed on disk since the model read it, a failed `edit` shows the current lines where it lands so the model can send it again without another read.
@@ -196,7 +196,10 @@ atom skills add --suggested     # taste-skill, impeccable, humanizer, ponytail, 
 atom skills add owner/repo/path # any skill on GitHub (needs git; fetches only that folder)
 atom skills search anti slop    # browse GitHub for skills
 atom skills remove NAME
+atom skills trust               # accept the skills this project brings
 ```
+
+A project's own skills steer the model, so atom ignores them until you accept them: read them, then run `/skills trust` in atom or `atom skills trust` in the folder. When they change, for example after a `git pull`, atom asks again.
 
 Installed skills are third-party instructions the model will follow: read one before you install it. `.source` in each folder records the repository and commit.
 
@@ -222,14 +225,14 @@ Pair atom on two machines, on a LAN or Tailscale, and the model on one can use t
 atom serve                      # listens on its Tailscale address, port 7477
 atom serve --addr 192.168.1.20  # or on a LAN address
 # it prints a one-time code; on the other machine
-atom pair 100.101.102.103 k7mq2xhp
+atom pair 100.101.102.103 k7mq2xhpw4nr
 ```
 
 The model then has a `peer` tool: `run` runs any of its tools there (`bash`, `read`, `edit`, `python`, …), `ask` messages the model on that machine, which works there and replies (the conversation continues across asks), and `info` shows its OS, folder, shell and model. `run` and `ask` ask for approval unless auto-accept is on.
 
 The [Atom app](app.md) pairs the same way and uses the same port: on a phone, run `atom serve` and enter the address and code in the app. `atom serve --local` is what the desktop app starts for this computer: it listens on 127.0.0.1 only, with a key it hands to the app.
 
-A paired machine has full access to the serving one: commands, files and its model. Pair only machines you control. Pairing is an X25519 key exchange authenticated by the code (valid for 5 minutes and 5 tries), so neither the code nor the secret crosses the network. Every request is signed with the shared secret, expires after 60 seconds and is never accepted twice. Requests are signed, not encrypted: on Tailscale the connection is encrypted, on a plain LAN anyone on the network can read the traffic. `atom serve` never listens on every interface by itself.
+A paired machine has full access to the serving one: commands, files and its model. Pair only machines you control. Pairing is an X25519 key exchange authenticated by the code (valid for 5 minutes and 5 tries), so neither the code nor the secret crosses the network. Every request is signed with the shared secret, expires after 60 seconds and is never accepted twice. Requests and answers are encrypted, so others on the network see only that two machines talk, when, how much and which kind of request. Both sides need atom 0.3.12 or newer. `atom serve` never listens on every interface by itself.
 
 ## Sessions
 
@@ -270,6 +273,8 @@ Every chat request re-sends the whole conversation, so the context size *is* the
 }
 ```
 
+An `npx` server ignores packages installed in the project atom is opened in, and `python -m` ignores the project's modules, so a repository can't replace your server. To use a project's own copy, set `cwd` on the server.
+
 | Key | Meaning |
 |---|---|
 | `auth` | `claude` (Claude Code login), `anthropic` (API key), `google` (Google/Antigravity subscription), `chatgpt` (ChatGPT subscription) or `openai` (any OpenAI-compatible API) |
@@ -297,6 +302,7 @@ Every chat request re-sends the whole conversation, so the context size *is* the
 | `auto_accept`, `mods` | start with auto-accept on, like `--yolo` (`false`); load installed [mods](mods.md) (`true`) |
 | `output_cap`, `read_lines`, `reminder_every` | characters of tool output the model sees (`20000`), lines a read returns (`2000`), tool rounds between reminders of the request (`20`, `0` = off) |
 | `theme`, `reduced_motion`, `expand_thinking`, `expand_tools` | theme from a mod, still marks instead of animations, and whether thinking and tool output start expanded (all off by default) |
+| `discord` | `true` shows on your Discord profile that you use Atom, while a terminal session is open and the Discord desktop app runs on the same computer: the model, whether it is working, tokens, context use, how long Atom has been open, and a **Get Atom** button. Folders, prompts and costs are never sent. Default `false`; `/settings discord on` applies at once |
 | `mcp_servers` | MCP servers, in Claude Code's `mcpServers` format |
 | `peers` | paired machines, written by `atom pair` and `atom serve` (holds secrets; the file is private) |
 

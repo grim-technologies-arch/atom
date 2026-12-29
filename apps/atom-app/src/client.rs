@@ -1,7 +1,8 @@
 //! Talking to `atom serve`: pairing (X25519 + a shared code, as `atom pair`
-//! does) and signed requests (HMAC-SHA256 over peer, path, time, nonce, body).
+//! does) and signed, encrypted requests (HMAC-SHA256 over peer, path, time, nonce, body;
+//! ChaCha20-Poly1305). src/cluster.rs has the same code for the other side.
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::{agreement, hmac};
+use ring::{aead, agreement, hmac};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -26,6 +27,36 @@ fn mac(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
         c.update(b"\n");
     }
     c.sign().as_ref().to_vec()
+}
+
+/// ChaCha20-Poly1305 with a key used for one message only, so the nonce can be zero.
+fn cipher(key: &[u8]) -> Option<(aead::LessSafeKey, aead::Nonce)> {
+    let k = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key).ok()?;
+    Some((aead::LessSafeKey::new(k), aead::Nonce::assume_unique_for_key([0; 12])))
+}
+
+/// `about` isn't secret, but `open` fails when it differs.
+fn seal(key: &[u8], about: &str, mut data: Vec<u8>) -> Option<Vec<u8>> {
+    let (k, n) = cipher(key)?;
+    k.seal_in_place_append_tag(n, aead::Aad::from(about.as_bytes()), &mut data).ok()?;
+    Some(data)
+}
+
+fn open(key: &[u8], about: &str, mut data: Vec<u8>) -> Option<Vec<u8>> {
+    let (k, n) = cipher(key)?;
+    let len = k.open_in_place(n, aead::Aad::from(about.as_bytes()), &mut data).ok()?.len();
+    data.truncate(len);
+    Some(data)
+}
+
+/// The key of one request's body: `nonce` is random and never accepted twice.
+fn request_key(secret: &[u8], time: &str, nonce: &str) -> Vec<u8> {
+    mac(secret, &[b"atom request", time.as_bytes(), nonce.as_bytes()])
+}
+
+/// The key of the answer to the request signed `sig`, so an answer fits no other request.
+fn reply_key(secret: &[u8], sig: &str) -> Vec<u8> {
+    mac(secret, &[b"atom reply", sig.as_bytes()])
 }
 
 fn agent(read: Duration) -> ureq::Agent {
@@ -62,21 +93,35 @@ impl Conn {
         let mut n = [0u8; 16];
         let _ = SystemRandom::new().fill(&mut n);
         let nonce = hex(&n);
-        let sig = hex(&mac(&self.secret, &[self.peer.as_bytes(), path.as_bytes(), time.as_bytes(), nonce.as_bytes(), body.as_bytes()]));
-        let r = http()
+        // The atom on this computer may be an older one, and loopback has no listeners.
+        let clear = self.peer == "local-app" && self.url.starts_with("http://127.0.0.1:");
+        let body = if clear {
+            body.into_bytes()
+        } else {
+            seal(&request_key(&self.secret, &time, &nonce), path, body.into_bytes()).ok_or("encryption failed")?
+        };
+        let sig = hex(&mac(&self.secret, &[self.peer.as_bytes(), path.as_bytes(), time.as_bytes(), nonce.as_bytes(), &body]));
+        let mut r = http()
             .post(&format!("{}{path}", self.url))
             .header("x-atom-peer", &self.peer)
             .header("x-atom-time", &time)
             .header("x-atom-nonce", &nonce)
+            .header("x-atom-enc", if clear { "0" } else { "1" })
             .header("x-atom-sig", &sig)
             .header("content-type", "application/json")
-            .send(&body)
+            .send(&body[..])
             .map_err(|e| friendly(&e.to_string()))?;
         let code = r.status().as_u16();
-        let text = r.into_body().read_to_string().map_err(|e| e.to_string())?;
-        let v: Value = serde_json::from_str(&text).unwrap_or_default();
-        if code == 200 {
+        let data = r.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|e| e.to_string())?;
+        let sealed = if clear { None } else { open(&reply_key(&self.secret, &sig), &code.to_string(), data.clone()) };
+        // In the clear come only refusals from before the computer knew who asked, and
+        // whatever someone in between makes up.
+        let trusted = clear || sealed.is_some();
+        let v: Value = serde_json::from_slice(&sealed.unwrap_or(data)).unwrap_or_default();
+        if code == 200 && trusted {
             Ok(v)
+        } else if code == 200 {
+            Err("that computer's answer isn't encrypted: update atom there with `atom update`".into())
         } else {
             let e = v["error"].as_str().unwrap_or("request failed").to_string();
             Err(match (code, e.as_str()) {
@@ -148,6 +193,20 @@ pub fn pair(addr: &str, code: &str, me: &str) -> Res<(String, Conn)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The app and atom each have this code; both must make the same bytes.
+    #[test]
+    fn sealed_as_on_the_other_side() {
+        let secret = [7u8; 32];
+        let sealed = seal(&request_key(&secret, "1", "ab"), "/info", b"{}".to_vec()).unwrap();
+        assert_eq!(hex(&sealed), "fd38172c0b94e11451cd3bb8763afe714155");
+        let sealed = seal(&reply_key(&secret, "cd"), "200", b"{}".to_vec()).unwrap();
+        assert_eq!(hex(&sealed), "3866d59622c7faf56948f73674cd6b2bc502");
+        assert_eq!(open(&reply_key(&secret, "cd"), "200", sealed.clone()).unwrap(), b"{}");
+        assert!(open(&reply_key(&secret, "cd"), "400", sealed.clone()).is_none());
+        assert!(open(&reply_key(&secret, "ce"), "200", sealed).is_none());
+    }
+
     #[test]
     fn addresses() {
         assert_eq!(normalize("100.1.2.3"), "http://100.1.2.3:7477");

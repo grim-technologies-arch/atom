@@ -873,7 +873,7 @@ export component AppWindow inherits Window {
                             Field {
                                 label: "Pairing code";
                                 icon: Icons.lock;
-                                placeholder: "8 letters";
+                                placeholder: "12 letters";
                                 text <=> root.pair-code;
                                 mono: true;
                                 accepted => { root.do-pair(); }

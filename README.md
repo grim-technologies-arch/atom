@@ -16,7 +16,7 @@ curl -fsSL https://github.com/riz3y0/atom/releases/latest/download/install.sh | 
 irm https://github.com/riz3y0/atom/releases/latest/download/install.ps1 | iex
 ```
 
-Both installers put Atom in `~/.local/bin` (in Termux, `$PREFIX/bin`). If your terminal can’t find `atom`, add that folder to your PATH.
+Releases are signed: the installers (on Linux and macOS, if `openssl` is there) and `atom update` check the signature before they install. Both installers put Atom in `~/.local/bin` (in Termux, `$PREFIX/bin`). If your terminal can’t find `atom`, add that folder to your PATH.
 
 Prebuilt for Linux x64, ARM64, ARMv7 and RISC-V (static, any distro), macOS Apple silicon and Intel, Windows x64 and ARM64, FreeBSD x64, and Android ARM64 in Termux. Elsewhere, build from source with `cargo install --locked --path .`.
 

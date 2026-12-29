@@ -131,6 +131,8 @@ impl Ui {
             Err(e) => self.show_toast(format!("couldn't enhance the prompt: {}", clip_chars(&e, 120)), true),
             Ok(_) if now != draft => self.show_toast("you changed the prompt meanwhile, so the rewrite was dropped", true),
             Ok(t) => {
+                // What is sent must be what the user can see and review.
+                let t = sanitize_raw(&t).into_owned();
                 self.set_input(&t);
                 self.enhanced = Some((draft, t));
                 self.show_toast("prompt enhanced · review, then Enter · ctrl+g restores yours", false);

@@ -297,7 +297,8 @@ fn write_atomic_inner(path: &Path, data: &[u8], private: bool) -> io::Result<()>
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    if private {
+    if private || existing_perms.is_some() {
+        // Closed until it has its real mode: whoever opens it before keeps reading.
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
@@ -1111,7 +1112,7 @@ pub fn claude_token(cache: &mut Option<(String, u64)>) -> Res<String> {
                 continue;
             }
         };
-        let j: Value = serde_json::from_reader(r.into_reader()).map_err(|e| e.to_string())?;
+        let j = r.json()?;
         let at = j["access_token"].as_str().ok_or("token refresh: no access_token")?.to_string();
         let exp = now_ms() + j["expires_in"].as_u64().unwrap_or(3600) * 1000;
         let o = v["claudeAiOauth"].as_object_mut().ok_or("bad credentials file")?;
@@ -1499,7 +1500,7 @@ fn google_post(url: &str, form: &str) -> Res<Value> {
             }
             e => e.to_string(),
         })?;
-    serde_json::from_reader(r.into_reader()).map_err(|e| format!("token response: {e}"))
+    r.json().map_err(|e| format!("token response: {e}"))
 }
 
 fn b64url(data: &[u8]) -> String {
@@ -1538,25 +1539,25 @@ fn open_browser(url: &str) -> bool {
     crate::tools::start_aside(Command::new(prog).args(&args))
 }
 
-/// Pull `code` (or `error`) out of an OAuth redirect URL, or accept a bare code.
-fn oauth_code(input: &str) -> Result<String, String> {
+/// A query parameter of an OAuth redirect.
+fn oauth_param(input: &str, name: &str) -> Option<String> {
+    let query = input.split_once('?').map_or(input, |(_, q)| q);
+    query.split(['&', '#']).filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| form_decode(v)).filter(|v| !v.is_empty())
+}
+
+/// Pull `code` (or `error`) out of an OAuth redirect URL that answers the sign-in
+/// with this `state`, or accept a bare code.
+fn oauth_code(input: &str, state: &str) -> Result<String, String> {
     let s = input.trim();
-    let query = s.split_once('?').map_or(s, |(_, q)| q);
-    let mut code = String::new();
-    let mut error = String::new();
-    for kv in query.split(['&', '#']) {
-        let Some((k, v)) = kv.split_once('=') else { continue };
-        match k {
-            "code" => code = form_decode(v),
-            "error" => error = form_decode(v),
-            _ => {}
-        }
-    }
-    if !error.is_empty() {
+    if let Some(error) = oauth_param(s, "error") {
         return Err(format!("sign-in failed: {error}"));
     }
-    if !code.is_empty() {
-        return Ok(code);
+    if let Some(code) = oauth_param(s, "code") {
+        return match oauth_param(s, "state") {
+            Some(got) if got == state => Ok(code),
+            None if !s.contains("://") => Ok(code),
+            _ => Err("that redirect belongs to another sign-in; run `atom login` again".into()),
+        };
     }
     if s.is_empty() || s.contains(' ') || s.contains("://") || s.contains('/') {
         return Err("no authorization code in that input".into());
@@ -1566,8 +1567,9 @@ fn oauth_code(input: &str) -> Result<String, String> {
 
 /// One-shot local HTTP server for the OAuth redirect, on the fixed callback
 /// port the Google client is registered with. Returns `None` when the port is
-/// taken (then the user pastes the redirect URL instead).
-fn callback_listener(port: u16) -> Option<std::sync::mpsc::Receiver<String>> {
+/// taken (then the user pastes the redirect URL instead). Any web page can call
+/// this port, so only a request with our `state` ends the wait.
+fn callback_listener(port: u16, state: String) -> Option<std::sync::mpsc::Receiver<String>> {
     use std::io::{Read, Write as _};
     use std::net::TcpListener;
     let listener = TcpListener::bind(("127.0.0.1", port)).ok()?;
@@ -1586,7 +1588,8 @@ fn callback_listener(port: u16) -> Option<std::sync::mpsc::Receiver<String>> {
                     let n = s.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                     let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
-                    let body = if path.contains("code=") {
+                    let ours = oauth_param(&path, "state").as_ref() == Some(&state);
+                    let body = if ours && oauth_param(&path, "code").is_some() {
                         "<html><body><h3>Signed in to atom.</h3>You can close this window.</body></html>"
                     } else {
                         "<html><body><h3>Waiting for the sign-in to finish…</h3></body></html>"
@@ -1596,7 +1599,7 @@ fn callback_listener(port: u16) -> Option<std::sync::mpsc::Receiver<String>> {
                         body.len()
                     );
                     let _ = s.write_all(resp.as_bytes());
-                    if path.contains("code=") || path.contains("error=") {
+                    if ours && (oauth_param(&path, "code").is_some() || oauth_param(&path, "error").is_some()) {
                         let _ = tx.send(path);
                         return;
                     }
@@ -1609,12 +1612,12 @@ fn callback_listener(port: u16) -> Option<std::sync::mpsc::Receiver<String>> {
     Some(rx)
 }
 
-fn wait_for_code(rx: Option<std::sync::mpsc::Receiver<String>>, port: u16) -> Res<String> {
-    match rx {
+fn wait_for_code(port: u16, state: &str) -> Res<String> {
+    match callback_listener(port, state.to_string()) {
         Some(rx) => {
             println!("waiting for the browser to finish sign-in…");
             match rx.recv_timeout(Duration::from_secs(300)) {
-                Ok(url) => oauth_code(&url),
+                Ok(url) => oauth_code(&url, state),
                 Err(_) => Err("timed out waiting for the browser sign-in".into()),
             }
         }
@@ -1623,7 +1626,7 @@ fn wait_for_code(rx: Option<std::sync::mpsc::Receiver<String>>, port: u16) -> Re
                 "open the URL above in a browser. If it is on another machine, forward the callback first: ssh -L {port}:localhost:{port} <this-host>"
             );
             println!("{hint}");
-            oauth_code(&ask("paste the full redirect URL (or just the code): ")?)
+            oauth_code(&ask("paste the full redirect URL (or just the code): ")?, state)
         }
     }
 }
@@ -1635,7 +1638,7 @@ fn google_email(access: &str) -> Option<String> {
         .set("authorization", &format!("Bearer {access}"))
         .call()
         .ok()?;
-    let v: Value = serde_json::from_reader(r.into_reader()).ok()?;
+    let v = r.json().ok()?;
     v["email"].as_str().map(String::from)
 }
 
@@ -1662,7 +1665,7 @@ fn load_code_assist(access: &str) -> Res<String> {
                 continue;
             }
         };
-        let v: Value = serde_json::from_reader(r.into_reader()).map_err(|e| e.to_string())?;
+        let v = r.json()?;
         let p = &v["cloudaicompanionProject"];
         let id = p.as_str().or(p["id"].as_str()).unwrap_or("");
         if !id.is_empty() {
@@ -1686,13 +1689,14 @@ pub fn google_login() -> Res<()> {
         return Ok(());
     }
     let (verifier, challenge) = pkce_pair();
-    let state = b64url(json!({"verifier": verifier, "projectId": ""}).to_string().as_bytes());
+    // Its own random value: the state travels with the code, the verifier must not.
+    let (state, _) = pkce_pair();
     let url = google_auth_url(&challenge, &state);
     println!("\nSign in with the Google account that has Antigravity:\n\n{url}\n");
     if !open_browser(&url) {
         println!("(couldn't open a browser here)");
     }
-    let code = wait_for_code(callback_listener(GOOGLE_CALLBACK_PORT), GOOGLE_CALLBACK_PORT)?;
+    let code = wait_for_code(GOOGLE_CALLBACK_PORT, &state)?;
     let form = format!(
         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&client_secret={}&code_verifier={}",
         form_encode(&code),
@@ -1867,7 +1871,7 @@ pub fn chatgpt_login() -> Res<()> {
     if !open_browser(&url) {
         println!("(couldn't open a browser here)");
     }
-    let code = wait_for_code(callback_listener(OPENAI_CALLBACK_PORT), OPENAI_CALLBACK_PORT)?;
+    let code = wait_for_code(OPENAI_CALLBACK_PORT, &state)?;
     let form = format!(
         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
         form_encode(&code),
@@ -1908,13 +1912,30 @@ mod tests {
 
     #[test]
     fn oauth_code_reads_redirects_and_bare_codes() {
-        assert_eq!(oauth_code("http://localhost:36742/oauth-callback?code=4%2F0Ab&scope=x").unwrap(), "4/0Ab");
-        assert_eq!(oauth_code("  abc123  ").unwrap(), "abc123");
-        let e = oauth_code("http://localhost:36742/oauth-callback?error=access_denied").unwrap_err();
+        let read = |s: &str| oauth_code(s, "st");
+        assert_eq!(read("http://localhost:36742/oauth-callback?state=st&code=4%2F0Ab&scope=x").unwrap(), "4/0Ab");
+        assert_eq!(read("  abc123  ").unwrap(), "abc123");
+        let e = read("http://localhost:36742/oauth-callback?error=access_denied").unwrap_err();
         assert!(e.contains("access_denied"), "{e}");
-        assert!(oauth_code("http://localhost:36742/oauth-callback").is_err());
-        assert!(oauth_code("").is_err());
-        assert!(oauth_code("not a code").is_err());
+        assert!(read("http://localhost:36742/oauth-callback").is_err());
+        assert!(read("").is_err());
+        assert!(read("not a code").is_err());
+        // A redirect of a sign-in that somebody else started.
+        assert!(read("http://localhost:36742/oauth-callback?code=x&state=other").is_err());
+        assert!(read("http://localhost:36742/oauth-callback?code=x").is_err());
+    }
+
+    #[test]
+    fn the_callback_ignores_requests_without_our_state() {
+        use std::io::Read as _;
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let rx = callback_listener(port, "st".into()).unwrap();
+        for path in ["/cb?error=x", "/cb?code=evil", "/cb?code=evil&state=no", "/cb?code=good&state=st"] {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
+            let _ = s.read_to_string(&mut String::new());
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "/cb?code=good&state=st");
     }
 
     fn fake_jwt(claims: Value) -> String {
