@@ -142,7 +142,7 @@ fn detail_rows(all: &[&Kind], at: usize, w: usize, stopping: &[String]) -> Vec<S
     if !diff.is_empty() {
         rows.push(String::new());
         rows.push(format!(" {CYAN}Diff{RST}"));
-        rows.extend(render_diff_card_lines(&diff, lw, 400).0.into_iter().map(|r| format!("  {r}")));
+        rows.extend(render_diff_card_lines(&diff, lw, 400, false).0.into_iter().map(|r| format!("  {r}")));
     }
     let (notices, _) = extract_post_edit_notices(&clean);
     if !notices.is_empty() {

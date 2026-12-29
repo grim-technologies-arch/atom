@@ -1112,20 +1112,24 @@ fn event(st: &mut State, ui: &AppWindow, e: &Value) {
             let id = e["ask"].as_u64().unwrap_or(0);
             c.ask = Some((id, AskKind::Ask));
             ui.set_ask_input(false);
-            ui.set_ask_summary(s(&e["summary"]).into());
             let (summary, preview) = (s(&e["summary"]), s(&e["preview"]));
-            let mut lines = diff::from_unified(&preview);
-            if lines.is_empty() {
-                // A new file's preview is plain text: show the diff built from the waiting call.
-                if let Some(it) = c.items.iter().rev().find(|x| x.kind == "tool" && x.state == "wait" && !x.lines.is_empty()) {
-                    lines = it.lines.clone();
-                }
+            let lines = ask_lines(&summary, &preview, &c.items);
+            // Why it's risky (null when it isn't).
+            let danger = s(&e["danger"]);
+            let mut shown = summary.clone();
+            // A patch's summary only counts its files, and the diff of a single one has no header.
+            if let Some(files) = preview.lines().next().filter(|l| !lines.is_empty() && l.starts_with("files: ")) {
+                shown += &format!("\n{files}");
             }
+            if !danger.is_empty() {
+                shown += &format!("\nRisk: {danger}");
+            }
+            ui.set_ask_summary(shown.into());
             // The preview often repeats the summary's command: show it once.
             let preview = if !lines.is_empty() || summary.trim_end().ends_with(preview.trim()) { String::new() } else { preview };
             ui.set_ask_lines(model_of(lines.iter().map(|l| DiffLine { kind: l.kind.into(), text: l.text.as_str().into(), no: l.no.as_str().into() }).collect()));
             ui.set_ask_preview(preview.into());
-            ui.set_ask_danger(e["danger"] == true);
+            ui.set_ask_danger(!danger.is_empty());
             ui.set_ask_options(model_of(vec![]));
             ui.set_asking(true);
             ui.set_status("Waiting for you".into());
@@ -1221,6 +1225,20 @@ fn event(st: &mut State, ui: &AppWindow, e: &Value) {
         }
         _ => {}
     }
+}
+
+/// The diff to approve; empty for anything but an edit, whose preview is then
+/// shown as text. A command can contain diff-like text, or wait next to an
+/// edit: a diff in its place would hide what is being approved.
+fn ask_lines(summary: &str, preview: &str, items: &[Item]) -> Vec<diff::Line> {
+    let Some((name @ ("edit" | "write" | "patch"), title)) = summary.split_once(": ") else { return vec![] };
+    let lines = diff::from_unified(preview);
+    if !lines.is_empty() {
+        return lines;
+    }
+    // A new file's preview is plain text: show the diff built from the waiting call.
+    let it = items.iter().rev().find(|x| x.kind == "tool" && x.state == "wait" && x.name == name && x.title == title);
+    it.map(|x| x.lines.clone()).unwrap_or_default()
 }
 
 fn show_models(st: &State, ui: &AppWindow) {
@@ -1392,19 +1410,24 @@ fn pair(st: &mut State, ui: &AppWindow) {
     );
 }
 
+/// The program that opens a link. Not `cmd /c start` on Windows: cmd runs
+/// whatever follows an `&` in the link, and links come from the model.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn opener<'a>(os: &str, url: &'a str) -> (&'static str, Vec<&'a str>) {
+    match os {
+        "windows" => ("rundll32", vec!["url.dll,FileProtocolHandler", url]),
+        "macos" => ("open", vec![url]),
+        _ => ("xdg-open", vec![url]),
+    }
+}
+
 fn open_url(st: &mut State, ui: &AppWindow, url: &str) {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return;
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let (prog, args): (&str, Vec<&str>) = if cfg!(windows) {
-            ("cmd", vec!["/c", "start", "", url])
-        } else if cfg!(target_os = "macos") {
-            ("open", vec![url])
-        } else {
-            ("xdg-open", vec![url])
-        };
+        let (prog, args) = opener(std::env::consts::OS, url);
         if std::process::Command::new(prog).args(args).spawn().is_ok() {
             return;
         }
@@ -1707,4 +1730,28 @@ fn android_main(app: slint::android::AndroidApp) {
 /// Back button / gesture on phones: true when handled.
 pub fn go_back() -> bool {
     with(back).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_never_reach_a_shell() {
+        let url = "https://x/?a=1&calc";
+        assert_eq!(opener("windows", url), ("rundll32", vec!["url.dll,FileProtocolHandler", url]));
+    }
+
+    #[test]
+    fn approval_shows_the_call_itself() {
+        let new = json!({"path": "n.txt", "content": "hi"});
+        let write = Item { kind: "tool", name: "write".into(), title: "n.txt".into(), state: "wait".into(), lines: diff::from_tool("write", &new), ..Default::default() };
+        let items = [write];
+        // A command keeps its own preview: next to a waiting edit, and with a diff inside.
+        assert!(ask_lines("bash: echo …", "echo\nrm x", &items).is_empty());
+        assert!(ask_lines("bash: rm x …", "rm x\n@@ -1 +1 @@\n-a\n+b", &items).is_empty());
+        assert_eq!(ask_lines("write: n.txt", "n.txt (new file, 1 lines)\nhi", &items).len(), 1);
+        assert!(ask_lines("write: other", "other (new file, 1 lines)\nhi", &items).is_empty());
+        assert_eq!(ask_lines("edit: a", "--- a\n@@ -1 +1 @@\n-a\n+b", &[]).len(), 2);
+    }
 }

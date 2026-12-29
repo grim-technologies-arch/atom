@@ -678,6 +678,15 @@ pub fn invalidate(cwd: &Path) {
     }
 }
 
+/// A manifest's text. Not from a link to a device such as /dev/zero, which never ends.
+fn read_manifest(path: PathBuf) -> Option<String> {
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
 /// Detect primary build/test/check commands for the repo from manifest files
 /// (Cargo.toml, package.json, pyproject.toml, go.mod, Makefile, justfile, CMakeLists.txt).
 #[allow(dead_code)]
@@ -697,7 +706,7 @@ pub fn detect_commands(cwd: &Path) -> Vec<String> {
     }
 
     // 2. Node / JS / TS (package.json)
-    if let Ok(raw) = fs::read_to_string(cwd.join("package.json")) {
+    if let Some(raw) = read_manifest(cwd.join("package.json")) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
             let pm = if cwd.join("pnpm-lock.yaml").is_file() {
                 "pnpm"
@@ -732,7 +741,7 @@ pub fn detect_commands(cwd: &Path) -> Vec<String> {
     }
 
     // 3. Python (pyproject.toml)
-    if let Ok(raw) = fs::read_to_string(cwd.join("pyproject.toml")) {
+    if let Some(raw) = read_manifest(cwd.join("pyproject.toml")) {
         let prefix = if cwd.join("uv.lock").is_file() || raw.contains("[tool.uv") {
             "uv run "
         } else if cwd.join("poetry.lock").is_file() || raw.contains("[tool.poetry") {
@@ -757,7 +766,7 @@ pub fn detect_commands(cwd: &Path) -> Vec<String> {
 
     // 5. Makefile
     for mf in ["Makefile", "GNUmakefile", "makefile"] {
-        if let Ok(raw) = fs::read_to_string(cwd.join(mf)) {
+        if let Some(raw) = read_manifest(cwd.join(mf)) {
             let targets = parse_make_targets(&raw);
             for key in ["test", "check", "build", "lint"] {
                 if targets.contains(key) {
@@ -770,7 +779,7 @@ pub fn detect_commands(cwd: &Path) -> Vec<String> {
 
     // 6. justfile
     for jf in ["justfile", "Justfile", ".justfile"] {
-        if let Ok(raw) = fs::read_to_string(cwd.join(jf)) {
+        if let Some(raw) = read_manifest(cwd.join(jf)) {
             let recipes = parse_just_recipes(&raw);
             for key in ["test", "check", "build", "lint"] {
                 if recipes.contains(key) {
@@ -4128,7 +4137,16 @@ fn parse_file(cwd: &Path, s: &Stale) -> Option<CachedFile> {
     let (masked, starts_in_str) = mask_all_lines(&lines, s.lang);
     let mut defs = extract_definitions(&lines, &masked, s.lang);
     defs.shrink_to_fit();
-    let notes = defs.iter().map(|d| describe_def(&lines, &masked, &starts_in_str, d, s.lang)).collect();
+    // How far to look for the end of each: with a file full of openings that never close, all
+    // of them would search the rest of it.
+    let reach = (10_000_000 / defs.len().max(1)).max(100);
+    let notes = defs
+        .iter()
+        .map(|d| {
+            let end = d.line.saturating_add(reach).min(lines.len());
+            describe_def(&lines[..end], &masked[..end], &starts_in_str[..end], d, s.lang)
+        })
+        .collect();
     Some(CachedFile {
         mtime: s.mtime,
         size: s.size,
@@ -4170,6 +4188,7 @@ fn member_names(masked: &[String], idx: usize, end: usize, lang: Lang) -> String
         return String::new();
     };
     let mut names: Vec<&str> = Vec::new();
+    let mut seen = HashSet::new();
     for line in body.iter().filter(|l| leading_indent(l) == indent) {
         let text = line.trim_start();
         if !text.starts_with(|c: char| c.is_alphabetic() || c == '_') {
@@ -4186,7 +4205,7 @@ fn member_names(masked: &[String], idx: usize, end: usize, lang: Lang) -> String
         } else {
             words.iter().map(|(_, w)| *w).find(|w| !skip.contains(w))
         };
-        names.extend(name.filter(|n| !names.contains(n)));
+        names.extend(name.filter(|n| seen.insert(*n)));
     }
     let more = names.len().saturating_sub(16);
     names.truncate(16);
@@ -4812,6 +4831,50 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_manifest_that_is_a_device_is_not_read() {
+        let d = TempDir::new("dev_zero");
+        for f in ["package.json", "pyproject.toml", "Makefile", "justfile"] {
+            std::os::unix::fs::symlink("/dev/zero", d.path.join(f)).unwrap();
+        }
+        assert!(detect_commands(&d.path).is_empty());
+    }
+
+    /// Up to 2 MB of source written to be slow or to break the parser.
+    #[test]
+    fn hostile_source_is_parsed_quickly() {
+        let d = TempDir::new("hostile");
+        let mut unique = String::from("pub enum E {\n");
+        for i in 0..200_000 {
+            unique += &format!("A{i},\n");
+        }
+        unique += "}\n";
+        let fill = |s: &str| s.repeat(1_900_000 / s.len());
+        let odd = "\"\"\"é'{\\\n#{ r#\"` ${ */ /* <<EOF\n{}); => ) = class ß { def fn( do end:\n'''\u{202e}type 日 = (\n";
+        let files = [
+            ("calls.rs", Lang::Rust, fill("fn a(\n")),
+            ("calls.c", Lang::CFamily, fill("int a(\n")),
+            ("nested.rs", Lang::Rust, fill("struct a {\n")),
+            ("open.py", Lang::Python, fill("def a(\n")),
+            ("open.rb", Lang::Ruby, fill("class A\n")),
+            ("open.ts", Lang::JsTs, fill("function a(\n")),
+            ("open.lua", Lang::Lua, fill("function a(\n")),
+            ("documented.rs", Lang::Rust, fill("/// a\nfn a() {}\n")),
+            ("unique.rs", Lang::Rust, unique),
+            ("odd.rs", Lang::Rust, fill(odd)),
+            ("odd.ts", Lang::JsTs, fill(odd)),
+            ("odd.py", Lang::Python, fill(odd)),
+        ];
+        for (rel, lang, text) in files {
+            d.write(rel, &text);
+            let t = Instant::now();
+            let _ = parse_file(&d.path, &Stale { rel: rel.into(), mtime: UNIX_EPOCH, size: text.len() as u64, lang });
+            // Seconds natively, most of a minute on CI's emulated RISC-V, many minutes when quadratic.
+            assert!(t.elapsed() < Duration::from_secs(120), "{rel}: {:?}", t.elapsed());
         }
     }
 

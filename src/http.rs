@@ -1,7 +1,7 @@
 //! Shared request policy. Keep error bodies for provider retries and diagnostics.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -68,34 +68,162 @@ impl Request {
     pub fn send_bytes(self, body: &[u8]) -> Result<Response, Error> {
         self.execute(body)
     }
+    /// Follows redirects itself: ureq would hand `x-api-key` and the like to whatever host a
+    /// redirect names, and let a public site point us at this machine or its network.
     fn execute(self, body: impl ureq::AsSendBody) -> Result<Response, Error> {
         let req = self.builder.body(body).map_err(ureq::Error::Http)?;
-        let agent = &self.client.0;
-        // A proxy can't reach this machine's own servers (Ollama, dev servers, MCP).
-        let direct = agent.config().proxy().is_some() && req.uri().host().is_some_and(is_loopback);
-        let req = match (self.timeout, self.headers_within) {
-            (None, None) if !direct => req,
-            (global, headers) => {
-                let mut c = agent.configure_request(req);
-                if direct {
-                    c = c.proxy(None);
-                }
-                if global.is_some() {
-                    c = c.timeout_global(global);
-                }
-                if headers.is_some() {
-                    c = c.timeout_recv_response(headers);
-                }
-                c.build()
+        let config = self.client.0.config();
+        let (start, limit) = (Instant::now(), self.timeout.or(config.timeouts().global));
+        let (mut method, mut uri, mut headers) = (req.method().clone(), req.uri().clone(), req.headers().clone());
+        let (mut r, mut public) = self.client.hop(req, limit, self.headers_within, false)?;
+        let mut hops = 0;
+        while matches!(r.status(), 301 | 302 | 303 | 307 | 308) && config.max_redirects() > 0 {
+            let Some(location) = r.header("location") else { break };
+            if hops == config.max_redirects() {
+                return Err(ureq::Error::TooManyRedirects.into());
             }
-        };
-        let r = Response(agent.run(req)?);
+            hops += 1;
+            let next = join(&uri, location).ok_or_else(|| ureq::Error::BadUri(location.to_string()))?;
+            if r.status() >= 307 {
+                // The body is gone, and DELETE isn't repeated elsewhere either.
+                if matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+                    return Err(ureq::Error::RedirectFailed.into());
+                }
+            } else if method != http::Method::HEAD {
+                method = http::Method::GET;
+            }
+            for h in ["authorization", "cookie", "content-length", "transfer-encoding"] {
+                headers.remove(h);
+            }
+            if !same_origin(&uri, &next) {
+                let harmless = ["accept", "accept-language", "content-type", "user-agent"];
+                headers = harmless.iter().filter_map(|h| Some((http::HeaderName::from_static(h), headers.get(*h)?.clone()))).collect();
+            }
+            // Reading a short body to its end keeps the connection.
+            let _ = io::copy(&mut r.into_reader().take(64 << 10), &mut io::sink());
+            uri = next;
+            let mut req = http::Request::new(());
+            (*req.method_mut(), *req.uri_mut(), *req.headers_mut()) = (method.clone(), uri.clone(), headers.clone());
+            let left = limit.map(|d| d.saturating_sub(start.elapsed()).max(Duration::from_millis(1)));
+            (r, public) = self.client.hop(req, left, self.headers_within, public)?;
+        }
         if r.status() >= 400 {
             Err(Error::Status(r.status(), r))
         } else {
             Ok(r)
         }
     }
+}
+impl Client {
+    /// One request without its redirects, and whether a public address answered it.
+    /// `public_only` refuses any other address before a byte is sent.
+    fn hop(&self, req: http::Request<impl ureq::AsSendBody>, limit: Option<Duration>, headers: Option<Duration>, public_only: bool) -> Result<(Response, bool), ureq::Error> {
+        let agent = &self.0;
+        let host = req.uri().host().unwrap_or_default().to_string();
+        // A proxy can't reach this machine's own servers (Ollama, dev servers, MCP).
+        let direct = is_loopback(&host);
+        let proxied = !direct && agent.config().proxy().is_some_and(|p| !p.is_no_proxy(req.uri()));
+        // A proxy looks names up itself. Where this machine knows the name too, its answer counts;
+        // the lookup is only worth it for a redirect.
+        let bare = host.trim_matches(['[', ']']);
+        let private = match bare.parse() {
+            Ok(ip) => !is_public(ip),
+            Err(_) => public_only && proxied && (bare, 80).to_socket_addrs().is_ok_and(|mut a| a.any(|a| !is_public(a.ip()))),
+        };
+        if public_only && proxied && private {
+            return Err(refused());
+        }
+        let mut c = agent.configure_request(req).max_redirects(0);
+        if direct {
+            c = c.proxy(None);
+        }
+        if limit.is_some() {
+            c = c.timeout_global(limit);
+        }
+        if headers.is_some() {
+            c = c.timeout_recv_response(headers);
+        }
+        PUBLIC_ONLY.set(public_only && !proxied);
+        let r = agent.run(c.build());
+        PUBLIC_ONLY.set(false);
+        Ok((Response(r?), if proxied { !private } else { PUBLIC_PEER.get() }))
+    }
+}
+
+thread_local! {
+    /// Whether requests of this thread may only go to public addresses.
+    static PUBLIC_ONLY: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread's last request went to a public address.
+    static PUBLIC_PEER: Cell<bool> = const { Cell::new(false) };
+}
+
+fn refused() -> ureq::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "refused a redirect from a public site to a private address").into()
+}
+
+/// Not this machine, its network or a cloud's metadata service.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let shared = o[0] == 100 && (64..128).contains(&o[1]); // carrier NAT, Tailscale
+            !(o[0] == 0 || v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast() || shared)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(v4.into());
+            }
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return is_public(Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])).into()); // NAT64
+            }
+            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || s[0] & 0xfe00 == 0xfc00 || s[0] & 0xffc0 == 0xfe80)
+        }
+    }
+}
+
+/// Whether a redirect stays with the server that was asked; http to https on it counts.
+fn same_origin(a: &http::Uri, b: &http::Uri) -> bool {
+    let port = |u: &http::Uri| u.port_u16().unwrap_or(if u.scheme_str() == Some("https") { 443 } else { 80 });
+    let host = |u: &http::Uri| u.host().map(str::to_ascii_lowercase);
+    let upgraded = b.scheme_str() == Some("https") && port(a) == 80 && port(b) == 443;
+    host(a) == host(b) && ((a.scheme() == b.scheme() && port(a) == port(b)) || upgraded)
+}
+
+/// The address a `Location` means, seen from `base`; None when it isn't an http(s) one.
+fn join(base: &http::Uri, location: &str) -> Option<http::Uri> {
+    let loc = location.split('#').next()?;
+    let scheme = base.scheme_str()?;
+    let low = loc.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return loc.parse().ok();
+    }
+    if loc.starts_with("//") {
+        return format!("{scheme}:{loc}").parse().ok();
+    }
+    let (path, query) = loc.split_once('?').map_or((loc, None), |(p, q)| (p, Some(q)));
+    if path.split('/').next()?.contains(':') {
+        return None; // another scheme
+    }
+    let full = match path {
+        "" => base.path().to_string(),
+        p if p.starts_with('/') => p.to_string(),
+        p => format!("{}/{p}", base.path().rsplit_once('/').map_or("", |(dir, _)| dir)),
+    };
+    let mut out: Vec<&str> = vec![];
+    let mut segments = full.split('/').skip(1).peekable();
+    while let Some(s) = segments.next() {
+        if s == ".." {
+            out.pop();
+        }
+        if s != "." && s != ".." {
+            out.push(s);
+        } else if segments.peek().is_none() {
+            out.push("");
+        }
+    }
+    let query = query.map_or(String::new(), |q| format!("?{q}"));
+    format!("{scheme}://{}/{}{query}", base.authority()?, out.join("/")).parse().ok()
 }
 
 /// A request's hold on the connection it runs on, for the thread that waits for the answer:
@@ -310,6 +438,11 @@ impl Transport for Socket {
             self.limits.1 = limit;
         }
         LINK.with_borrow(|l| l.as_ref().map_or(Ok(()), |l| l.attach(&self.stream)))?;
+        // Checked on the connection itself: a name can mean another address on every lookup.
+        PUBLIC_PEER.set(is_public(self.stream.peer_addr().map_err(Self::hung_up)?.ip()));
+        if PUBLIC_ONLY.get() && !PUBLIC_PEER.get() {
+            return Err(refused());
+        }
         (&*self.stream).write_all(&self.buffers.output()[..amount]).map_err(|e| Self::error(e, timeout.reason))
     }
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
@@ -391,6 +524,10 @@ impl Response {
     pub fn into_reader(self) -> impl std::io::Read + Send + 'static {
         self.0.into_body().into_reader()
     }
+    /// The body as JSON; one over 32 MB is an error, not memory.
+    pub fn json(self) -> Result<serde_json::Value, String> {
+        serde_json::from_reader(io::BufReader::new(self.into_reader().take(32 << 20))).map_err(|e| e.to_string())
+    }
     pub fn into_string(self) -> Result<String, ureq::Error> {
         self.0
             .into_body()
@@ -436,6 +573,83 @@ mod tests {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
         });
         assert_eq!(c.get(&url).call().unwrap().into_string().unwrap(), "ok");
+    }
+
+    /// Answers one request with `head` and an empty body, and returns what was asked.
+    fn answer_once(head: String) -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            // All of the request: closing with some of it unread resets the connection on Windows.
+            let mut asked = String::new();
+            let mut b = [0u8; 4096];
+            loop {
+                let body = asked.split_once("\r\n\r\n").map(|(head, body)| {
+                    let len = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |n| n.parse().unwrap());
+                    body.len() >= len
+                });
+                let n = if body == Some(true) { 0 } else { s.read(&mut b).unwrap_or(0) };
+                if n == 0 {
+                    break;
+                }
+                asked += &String::from_utf8_lossy(&b[..n]).to_ascii_lowercase();
+            }
+            let _ = s.write_all(format!("HTTP/1.1 {head}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes());
+            asked
+        });
+        (port, h)
+    }
+
+    #[test]
+    fn redirects_to_another_host_carry_no_credentials() {
+        let (other, asked) = answer_once("200 OK".into());
+        let (first, _) = answer_once(format!("302 Found\r\nlocation: http://127.0.0.1:{other}/x"));
+        let r = crate::api::shared_http()
+            .post(&format!("http://127.0.0.1:{first}/"))
+            .set("x-api-key", "sekret")
+            .set("authorization", "Bearer sekret")
+            .set("chatgpt-account-id", "sekret")
+            .set("accept", "application/json")
+            .send_string("sekret")
+            .unwrap();
+        assert_eq!(r.get_url().path(), "/x");
+        let asked = asked.join().unwrap();
+        assert!(asked.starts_with("get /x ") && asked.contains("accept: application/json"), "{asked}");
+        assert!(!asked.contains("sekret"), "{asked}");
+    }
+
+    #[test]
+    fn public_sites_cannot_redirect_to_private_addresses() {
+        for ip in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "169.254.169.254", "100.100.100.200", "0.0.0.0", "::1", "fe80::1", "fd00:ec2::254", "::ffff:127.0.0.1", "64:ff9b::a9fe:a9fe"] {
+            assert!(!super::is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "172.32.0.1", "2606:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(super::is_public(ip.parse().unwrap()), "{ip}");
+        }
+        // The hop after a public one: nothing is sent to an address on this machine.
+        let (port, asked) = answer_once("200 OK".into());
+        let req = ureq::http::Request::get(format!("http://localhost:{port}/")).body(()).unwrap();
+        let e = crate::api::shared_http().hop(req, None, None, true).unwrap_err();
+        assert!(e.to_string().contains("private address"), "{e}");
+        assert_eq!(asked.join().unwrap(), "");
+    }
+
+    #[test]
+    fn redirect_targets() {
+        let base = "https://a.com/dir/page?q=1".parse().unwrap();
+        let to = |l: &str| super::join(&base, l).map(|u| u.to_string());
+        assert_eq!(to("next?x=../y#frag").as_deref(), Some("https://a.com/dir/next?x=../y"));
+        assert_eq!(to("../up/./").as_deref(), Some("https://a.com/up/"));
+        assert_eq!(to("/r:1").as_deref(), Some("https://a.com/r:1"));
+        assert_eq!(to("?p=2").as_deref(), Some("https://a.com/dir/page?p=2"));
+        assert_eq!(to("//b.com/x").as_deref(), Some("https://b.com/x"));
+        assert_eq!(to("HTTP://b.com/x").map(|u| u.to_ascii_lowercase()).as_deref(), Some("http://b.com/x"));
+        assert_eq!(to("file:///etc/passwd"), None);
+        let same = |a: &str, b: &str| super::same_origin(&a.parse().unwrap(), &b.parse().unwrap());
+        assert!(same("https://a.com/", "https://A.com:443/x") && same("http://a.com/", "https://a.com/"));
+        assert!(!same("https://a.com/", "http://a.com/") && !same("https://a.com/", "https://a.com:8443/") && !same("https://a.com/", "https://b.com/"));
     }
 
     #[test]

@@ -813,11 +813,10 @@ pub fn python_available() -> bool {
     })
 }
 
-/// Tools the model calls directly in code mode. Everything else is reachable from
-/// `python` as `atom.<name>`, which is a fraction of the tokens and runs in parallel.
-/// The reading tools stay direct because python asks each time and they don't.
+/// Tools the model calls directly. Everything else is reachable from `python`
+/// as `atom.<name>`, which is a fraction of the tokens and runs in parallel.
 fn native_tool(name: &str) -> bool {
-    matches!(name, "python" | "todo" | "ask" | "agent" | "team" | "task" | "memory" | "make_tool" | "settings" | "read" | "grep" | "glob" | "map" | "symbol")
+    matches!(name, "python" | "todo" | "ask" | "agent" | "team" | "task" | "memory" | "make_tool" | "settings")
 }
 
 pub fn defs(eager: bool, task: bool) -> Value {
@@ -831,10 +830,12 @@ pub fn defs(eager: bool, task: bool) -> Value {
 pub fn needs_ok(name: &str, i: &Value) -> bool {
     match name {
         "present" => i["target"].as_str().is_some_and(|s| s.starts_with("https://") || s.starts_with("http://")),
-        // Python can do anything and its text doesn't show what, so every script
-        // asks. In code mode that one approval covers the calls the script makes.
+        // In code mode the python script is the checkpoint: a read-only script
+        // needs no approval, and one approval covers everything the script does.
+        // Outside code mode python is just Python: it always asks, as before.
+        "python" => !runs_unasked(i["code"].as_str().unwrap_or("")),
         // A search sends its words to another company, like a fetch.
-        "python" | "bash" | "elevate" | "write" | "edit" | "fetch" | "search" | "patch" => true,
+        "bash" | "elevate" | "write" | "edit" | "fetch" | "search" | "patch" => true,
         // What it saves runs later, in this and every later session here.
         "make_tool" => i["action"].as_str() != Some("list"),
         n if n.starts_with("my_") || crate::mods::is_tool(n) => true,
@@ -851,33 +852,24 @@ pub fn must_ask(name: &str, i: &Value, ctx: &Ctx) -> bool {
     needs_ok(name, i) || private_read(name, i, ctx).is_some()
 }
 
-/// Whether this call only looks at files in the working folder itself, for
-/// `atom serve --read-only`.
-pub fn stays_in_folder(name: &str, i: &Value, ctx: &Ctx) -> bool {
-    matches!(name, "read" | "grep" | "glob" | "map") && private_read_in(name, i, ctx, vec![normalize_path(&ctx.cwd, ".")]).is_none()
-}
-
 /// Why a call to a reading tool isn't free. Text in a repository can steer the
 /// model, so what it reads unasked stays inside the project.
 fn private_read(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
-    private_read_in(name, i, ctx, free_roots(&ctx.cwd))
-}
-
-fn private_read_in(name: &str, i: &Value, ctx: &Ctx, roots: Vec<PathBuf>) -> Option<String> {
     if !matches!(name, "read" | "grep" | "glob" | "map" | "symbol") {
         return None;
     }
     let paths = i["paths"].as_array().into_iter().flatten().chain([&i["path"], &i["paths"]]);
-    paths.filter_map(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).find_map(|p| private_path(ctx, p, roots.clone()))
+    paths.filter_map(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).find_map(|p| private_path(ctx, p))
 }
 
-fn private_path(ctx: &Ctx, raw: &str, mut roots: Vec<PathBuf>) -> Option<String> {
+fn private_path(ctx: &Ctx, raw: &str) -> Option<String> {
     let p = path(ctx, raw);
     let outside = |p: &Path| Some(format!("reads outside the project: {}", p.display()));
     let secret = |p: &Path| (credential_path(p) || holds_atom_keys(p)).then(|| format!("reads a file that usually holds credentials: {}", p.display()));
     if let Some(why) = secret(&p) {
         return Some(why);
     }
+    let mut roots = free_roots(ctx);
     let real_roots: Vec<PathBuf> = roots.iter().filter_map(|r| fs::canonicalize(r).ok()).collect();
     roots.extend(real_roots.iter().cloned());
     // Compared as text first: on Windows, only looking at \\host\share sends the user's login there.
@@ -897,11 +889,15 @@ fn private_path(ctx: &Ctx, raw: &str, mut roots: Vec<PathBuf>) -> Option<String>
 }
 
 /// Folders read without asking: the project (its whole repository when started in
-/// a subfolder), atom's scratch files and the installed skills.
-fn free_roots(cwd: &Path) -> Vec<PathBuf> {
-    let cwd = normalize_path(cwd, ".");
+/// a subfolder), atom's scratch files, this session's transcript and the user's skills.
+fn free_roots(ctx: &Ctx) -> Vec<PathBuf> {
+    let cwd = normalize_path(&ctx.cwd, ".");
     let mut roots = vec![crate::config::scratch_root()];
-    roots.extend(crate::skills::roots(&cwd));
+    roots.extend(crate::skills::own_roots());
+    // Scratch folders are named after their session.
+    if let Some(id) = ctx.spill.file_name() {
+        roots.push(crate::config::data_dir().join("sessions").join(id));
+    }
     // A home folder kept in git doesn't make all of it the project.
     let home = home();
     if let Some(repo) = cwd.ancestors().find(|a| a.join(".git").exists()).filter(|r| !inside(&home, r)) {
@@ -931,9 +927,10 @@ fn holds_atom_keys(p: &Path) -> bool {
 }
 
 /// Files that usually hold credentials, as `grep` skips them (see `credential_path`).
-const CREDENTIAL_GLOBS: [&str; 29] = [
+const CREDENTIAL_GLOBS: [&str; 32] = [
     ".env", ".env.*", ".netrc", "_netrc", ".git-credentials", ".npmrc", ".pypirc", ".pgpass", ".htpasswd", ".credentials.json", "credentials", "credentials.json",
     "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "*.ppk", ".ssh", ".aws", ".gnupg", ".azure", ".kube",
+    "**/.git/config", "**/.docker/config.json", "**/.codex/auth.json",
 ];
 
 fn credential_path(p: &Path) -> bool {
@@ -953,8 +950,232 @@ fn credential_path(p: &Path) -> bool {
     if [".example", ".sample", ".template", ".dist"].iter().any(|e| name.starts_with(".env.") && name.ends_with(e)) {
         return false;
     }
-    let dir = dirs.last().map_or("", String::as_str);
-    matches!((dir, name.as_str()), (".git", "config") | (".docker", "config.json") | (".codex", "auth.json")) || CREDENTIAL_GLOBS.iter().any(|g| glob_match(g, name))
+    let whole = parts.join("/");
+    CREDENTIAL_GLOBS.iter().any(|g| glob_match(g, &whole))
+}
+
+/// Whether this python script runs without approval; `python` then holds it to reading.
+fn runs_unasked(code: &str) -> bool {
+    code_mode() && python_readonly(code)
+}
+
+/// The tools a script that nobody approved may call.
+const PY_READ_TOOLS: [&str; 9] = ["read", "grep", "glob", "map", "symbol", "job", "todo", "memory", "__tools__"];
+
+/// Whether a python script can only look and print. Every module, attribute and
+/// name it uses has to be known as harmless: Python has too many ways to reach
+/// `open` or `os` for a list of bad ones. `PY_DRIVER` runs such a script without
+/// the session's variables, and the tool bridge only gives it `PY_READ_TOOLS`,
+/// so names it doesn't set itself or tool names it computes get it nowhere.
+fn python_readonly(code: &str) -> bool {
+    const MODULES: [&str; 5] = ["json", "re", "math", "collections", "itertools"];
+    #[rustfmt::skip]
+    const ATTRS: [&str; 98] = [
+        "read", "grep", "glob", "map", "symbol", "job", "todo", "memory", "parallel", "tools", "help",
+        "append", "add", "capitalize", "casefold", "center", "clear", "copy", "count", "decode", "difference", "discard", "encode",
+        "endswith", "extend", "find", "format", "fromkeys", "get", "index", "insert", "intersection", "isalnum", "isalpha",
+        "isdecimal", "isdigit", "isdisjoint", "islower", "isnumeric", "isspace", "issubset", "issuperset", "isupper", "items",
+        "join", "keys", "ljust", "lower", "lstrip", "partition", "pop", "popitem", "remove", "removeprefix", "removesuffix",
+        "replace", "reverse", "rfind", "rindex", "rjust", "rpartition", "rsplit", "rstrip", "setdefault", "sort", "split",
+        "splitlines", "startswith", "strip", "swapcase", "title", "translate", "union", "update", "upper", "values", "zfill",
+        "dumps", "loads", "compile", "escape", "findall", "finditer", "fullmatch", "match", "search", "sub", "group", "groups",
+        "Counter", "defaultdict", "deque", "most_common", "ceil", "floor", "sqrt", "chain", "groupby",
+    ];
+    #[rustfmt::skip]
+    const NAMES: [&str; 74] = [
+        "and", "as", "assert", "break", "continue", "def", "elif", "else", "except", "finally", "for", "from", "if", "import", "in",
+        "is", "lambda", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield", "True", "False", "None", "atom",
+        "abs", "all", "any", "bool", "bytes", "chr", "dict", "divmod", "enumerate", "filter", "float", "frozenset", "hash", "hex",
+        "int", "isinstance", "iter", "len", "list", "map", "max", "min", "next", "ord", "print", "range", "repr", "reversed",
+        "round", "set", "slice", "sorted", "str", "sum", "tuple", "zip", "Exception", "IndexError", "KeyError", "LookupError",
+        "RuntimeError", "StopIteration", "TypeError", "ValueError",
+    ];
+    // Not even as names of the script's own: a binding that never runs leaves the builtin.
+    #[rustfmt::skip]
+    const NEVER: [&str; 32] = [
+        "open", "exec", "eval", "compile", "getattr", "setattr", "delattr", "globals", "locals", "vars", "input", "breakpoint",
+        "memoryview", "type", "object", "super", "help", "quit", "exit", "dir", "copyright", "credits", "license", "classmethod",
+        "staticmethod", "property", "class", "global", "nonlocal", "async", "await", "del",
+    ];
+    let Some(toks) = python_tokens(code) else { return false };
+    let tok = |k: usize| toks.get(k).map_or("\n", String::as_str);
+    let is_name = |t: &str| t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+    let mut own: HashSet<&str> = HashSet::new();
+    let mut imports: HashSet<usize> = HashSet::new();
+    let (mut depth, mut start, mut k) = (0usize, 0usize, 0usize);
+    // The bracket depth of a parameter list or loop target, and what ends it.
+    let mut binding: Option<(usize, &str)> = None;
+    let mut inside = Vec::with_capacity(toks.len());
+    while k < toks.len() {
+        let t = tok(k);
+        inside.push(depth > 0);
+        if binding.is_some_and(|(d, end)| d == depth && t == end) {
+            binding = None;
+        }
+        match t {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "\n" | ";" | ":" if depth == 0 => start = k + 1,
+            "=" if depth == 0 => own.extend(toks[start..k].iter().map(String::as_str).filter(|t| is_name(t))),
+            "def" => binding = Some((depth + 1, ")")),
+            "lambda" => binding = Some((depth, ":")),
+            "for" => binding = Some((depth, "in")),
+            "import" | "from" if start == k => {
+                let from = t == "from";
+                if from && !(MODULES.contains(&tok(k + 1)) && tok(k + 2) == "import") {
+                    return false;
+                }
+                let mut j = if from { k + 3 } else { k + 1 };
+                imports.extend(k..j);
+                while !matches!(tok(j), "\n" | ";") {
+                    let t = tok(j);
+                    if is_name(t) && t != "as" {
+                        if tok(j - 1) != "as" && !(if from { ATTRS.contains(&t) } else { MODULES.contains(&t) }) {
+                            return false;
+                        }
+                        own.insert(t);
+                    } else if !matches!(t, "as" | "," | "(" | ")") {
+                        return false;
+                    }
+                    imports.insert(j);
+                    j += 1;
+                }
+                inside.resize(j, false);
+                k = j;
+                continue;
+            }
+            _ if is_name(t) && (binding.is_some() || tok(k + 1) == ":=" || (k > 0 && tok(k - 1) == "as")) => {
+                own.insert(t);
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    let known = (0..toks.len()).filter(|k| is_name(tok(*k))).all(|k| {
+        let t = tok(k);
+        if k > 0 && tok(k - 1) == "." {
+            return ATTRS.contains(&t);
+        }
+        let keyword_argument = inside[k] && tok(k + 1) == "=";
+        !t.starts_with("__") && !NEVER.contains(&t) && (NAMES.contains(&t) || own.contains(t) || keyword_argument || imports.contains(&k))
+    });
+    if !known {
+        return false;
+    }
+    // A parallel block can hold anything, so name-check the tools it runs.
+    if toks.iter().any(|t| t == "parallel") {
+        const MUTATING_TOOLS: [&str; 12] = ["write", "edit", "patch", "files", "bash", "elevate", "python", "fetch", "search", "peer", "make_tool", "agent"];
+        let quoted = |t: &str| code.contains(&format!("'{t}'")) || code.contains(&format!("\"{t}\""));
+        if MUTATING_TOOLS.iter().any(|t| quoted(t)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The tokens of a python script: names, operators, `0` for any number, `"` for
+/// any string (an f-string is followed by its expressions in brackets). None for
+/// what isn't certain to read the same way in every Python 3.
+fn python_tokens(code: &str) -> Option<Vec<String>> {
+    let b: Vec<char> = code.chars().collect();
+    let at = |k: usize| b.get(k).copied().unwrap_or('\0');
+    let mut out: Vec<String> = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            ' ' | '\t' | '\x0c' => i += 1,
+            '\n' | '\r' => {
+                out.push("\n".into());
+                i += 1;
+            }
+            '#' => {
+                while i < b.len() && !matches!(b[i], '\n' | '\r') {
+                    i += 1;
+                }
+            }
+            '\\' if matches!(at(i + 1), '\n') => i += 2,
+            '\'' | '"' => i = python_string(&b, i, false, &mut out)?,
+            '0'..='9' => {
+                while at(i).is_ascii_alphanumeric() || at(i) == '_' || (at(i) == '.' && at(i + 1).is_ascii_digit()) {
+                    i += 1;
+                }
+                out.push("0".into());
+            }
+            'a'..='z' | 'A'..='Z' | '_' => {
+                let from = i;
+                while at(i).is_ascii_alphanumeric() || at(i) == '_' {
+                    i += 1;
+                }
+                let word: String = b[from..i].iter().collect();
+                if !matches!(at(i), '\'' | '"') {
+                    out.push(word);
+                    continue;
+                }
+                let prefix = word.to_ascii_lowercase();
+                if prefix.len() > 2 || !prefix.chars().all(|c| "rbuft".contains(c)) {
+                    return None;
+                }
+                i = python_string(&b, i, prefix.contains(['f', 't']), &mut out)?;
+            }
+            _ if c.is_ascii_punctuation() && c != '\\' => {
+                let two = "=!<>:+-*/%&|^@".contains(c) && at(i + 1) == '=';
+                out.push(if two { format!("{c}=") } else { c.into() });
+                i += if two { 2 } else { 1 };
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Reads the string whose opening quote is at `i`; returns where it ends.
+fn python_string(b: &[char], mut i: usize, formatted: bool, out: &mut Vec<String>) -> Option<usize> {
+    let q = b[i];
+    let closes = |k: usize, n: usize| b.get(k..k + n).is_some_and(|s| s.iter().all(|c| *c == q));
+    let n = if closes(i, 3) { 3 } else { 1 };
+    i += n;
+    out.push("\"".into());
+    while !closes(i, n) {
+        match *b.get(i)? {
+            '\n' | '\r' if n == 1 => return None,
+            '\\' if formatted && matches!(b.get(i + 1), Some('{' | '}')) => i += 1,
+            '\\' => i += 2,
+            '{' if formatted && b.get(i + 1) == Some(&'{') => i += 2,
+            '{' if formatted => {
+                let from = i + 1;
+                let (mut depth, mut quote, mut end) = (0usize, None, None);
+                i = from;
+                loop {
+                    let c = *b.get(i)?;
+                    // Before 3.12 the string would end or break off here.
+                    if c == q || matches!(c, '\\' | '\n' | '\r' | '#') {
+                        return None;
+                    }
+                    match (quote, c) {
+                        (Some(open), _) => quote = (c != open).then_some(open),
+                        (None, '\'' | '"') if end.is_none() => quote = Some(c),
+                        (None, '}') if depth == 0 => break,
+                        (None, '{') => return None,
+                        (None, '(' | '[') => depth += 1,
+                        (None, ')' | ']') => depth = depth.saturating_sub(1),
+                        // The rest is the conversion and format, not code.
+                        (None, ':') if depth == 0 => end = end.or(Some(i)),
+                        (None, '!') if depth == 0 && b.get(i + 1) != Some(&'=') => end = end.or(Some(i)),
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                let field: String = b[from..end.unwrap_or(i)].iter().collect();
+                out.push("(".into());
+                out.extend(python_tokens(&field)?);
+                out.push(")".into());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Some(i + n)
 }
 
 /// Calls that must not overlap with any other call.
@@ -986,7 +1207,7 @@ pub fn summary(name: &str, i: &Value) -> String {
                 let off = i["offset"].as_u64().filter(|&n| n > 0);
                 let lim = i["limit"].as_u64().filter(|&n| n > 0);
                 let range = match (off, lim) {
-                    (Some(o), Some(l)) => format!(":{o}-{}", o + l - 1),
+                    (Some(o), Some(l)) => format!(":{o}-{}", o.saturating_add(l - 1)),
                     (Some(o), None) => format!(":{o}+"),
                     (None, Some(l)) => format!(":1-{l}"),
                     (None, None) => String::new(),
@@ -1053,17 +1274,10 @@ pub fn summary(name: &str, i: &Value) -> String {
     }
 }
 
-/// Rich preview shown to the user before approving a tool call.
+/// Rich preview shown to the user before approving a tool call. Never shortened (the prompt
+/// scrolls): a line left out would run unseen.
 #[allow(dead_code)]
 pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
-    let cap_lines = |s: &str, max_lines: usize| -> String {
-        let lines: Vec<&str> = s.lines().collect();
-        if lines.len() <= max_lines {
-            s.to_string()
-        } else {
-            format!("{}\n[… {} more lines …]", lines[..max_lines].join("\n"), lines.len() - max_lines)
-        }
-    };
     if let Some(why) = private_read(name, i, ctx) {
         return Some(why);
     }
@@ -1077,18 +1291,18 @@ pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
             if diff.is_empty() {
                 return Some(format!("{} (no changes)", p.display()));
             }
-            Some(format!("--- {}\n{}", p.display(), cap_lines(&diff, 40)))
+            Some(format!("--- {}\n{}", p.display(), diff))
         }
         "write" => {
             let p = path(ctx, i["path"].as_str()?);
             let content = i["content"].as_str()?;
             if let Ok(before) = fs::read_to_string(&p) {
                 let diff = unified_diff(&before, content, 2);
-                let body = if diff.is_empty() { "(no changes)".into() } else { cap_lines(&diff, 40) };
+                let body = if diff.is_empty() { "(no changes)".into() } else { diff };
                 Some(format!("--- {} (overwrite)\n{body}", p.display()))
             } else {
                 let n = content.lines().count();
-                Some(format!("{} (new file, {n} lines)\n{}", p.display(), cap_lines(content, 20)))
+                Some(format!("{} (new file, {n} lines)\n{}", p.display(), content))
             }
         }
         "patch" => {
@@ -1101,19 +1315,21 @@ pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
                 .map(|p| p.strip_prefix("b/").unwrap_or(p).to_string())
                 .collect();
             let header = if files.is_empty() { String::new() } else { format!("files: {}\n", files.join(", ")) };
-            Some(format!("{header}{}", cap_lines(diff, 40)))
+            Some(format!("{header}{}", diff))
         }
         n if crate::mods::is_tool(n) => Some(crate::mods::session().tool(n)?.script(i).unwrap_or_else(|e| e)),
-        "make_tool" => Some(cap_lines(i["command"].as_str()?, 40)),
-        n if n.starts_with("my_") => Some(custom_script(n, i, &ctx.cwd).map_or_else(|_| format!("{n} isn't defined"), |s| cap_lines(&s, 40))),
-        "bash" | "elevate" => Some(cap_lines(i["command"].as_str()?, 25)),
-        "peer" if i["action"] == "ask" => Some(cap_lines(i["text"].as_str()?, 25)),
-        "peer" if i["action"] == "run" => {
-            let input = &i["input"];
-            let text = input["command"].as_str().or_else(|| input["code"].as_str()).map_or_else(|| serde_json::to_string_pretty(input).unwrap_or_default(), String::from);
-            Some(format!("{} on {}:\n{}", i["tool"].as_str()?, i["peer"].as_str()?, cap_lines(&text, 25)))
+        "bash" | "elevate" | "make_tool" => Some(i["command"].as_str()?.into()),
+        // The summary has the URL; what is sent along must be seen too.
+        "fetch" => {
+            let sent: Vec<String> = [("headers", &i["headers"]), ("body", &i["body"])]
+                .into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| format!("{k}: {}", v.as_str().map_or_else(|| v.to_string(), String::from)))
+                .collect();
+            if sent.is_empty() { None } else { Some(sent.join("\n")) }
         }
-        "python" => Some(cap_lines(i["code"].as_str()?, 25)),
+        n if n.starts_with("my_") => Some(custom_script(n, i, &ctx.cwd).unwrap_or_else(|e| e)),
+        "python" => Some(i["code"].as_str()?.into()),
         "files" => {
             let op = i["op"].as_str()?;
             let src = i["path"].as_str().unwrap_or("");
@@ -1137,25 +1353,30 @@ pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
 #[allow(dead_code)]
 pub fn is_dangerous(name: &str, i: &Value, cwd: &Path) -> Option<String> {
     let cwd_norm = normalize_path(cwd, ".");
+    // A link in the workspace can lead out of it.
+    let cwd_real = canonical_for_check(&cwd_norm);
     match name {
         n if crate::mods::is_tool(n) => {
             let registry = crate::mods::session();
             let tool = registry.tool(n)?;
             detect_dangerous_bash(&tool.command).or_else(|| detect_dangerous_bash(&tool.script(i).ok()?))
         }
-        n if n.starts_with("my_") => detect_dangerous_bash(&custom_script(n, i, cwd).ok()?),
-        "peer" => detect_dangerous_bash(i["input"]["command"].as_str()?),
         "bash" | "elevate" | "make_tool" => {
             let cmd = i["command"].as_str().unwrap_or("");
             detect_dangerous_bash(cmd)
+        }
+        n if n.starts_with("my_") => detect_dangerous_bash(&custom_script(n, i, cwd).ok()?),
+        // Paths there can't be judged here, commands can.
+        "peer" if i["action"] == "run" && matches!(i["tool"].as_str(), Some("bash" | "elevate")) => {
+            detect_dangerous_bash(i["input"]["command"].as_str().unwrap_or(""))
         }
         "write" | "edit" => {
             let raw = i["path"].as_str().unwrap_or("");
             if raw.is_empty() {
                 return None;
             }
-            let p = normalize_path(&cwd_norm, raw);
-            if !p.starts_with(&cwd_norm) {
+            let p = canonical_for_check(&normalize_path(&cwd_norm, raw));
+            if !p.starts_with(&cwd_real) {
                 Some(format!("{name} targets path outside workspace: {}", p.display()))
             } else {
                 None
@@ -1165,7 +1386,12 @@ pub fn is_dangerous(name: &str, i: &Value, cwd: &Path) -> Option<String> {
             for key in ["path", "to"] {
                 if let Some(raw) = i[key].as_str().filter(|s| !s.is_empty()) {
                     let p = normalize_path(&cwd_norm, raw);
-                    if !p.starts_with(&cwd_norm) {
+                    // Deleting or moving a link touches the link, copying onto it what it points to.
+                    let real = match (p.parent(), p.file_name()) {
+                        (Some(dir), Some(name)) if key == "path" || i["op"].as_str() != Some("copy") => canonical_for_check(dir).join(name),
+                        _ => canonical_for_check(&p),
+                    };
+                    if p != cwd_norm && !real.starts_with(&cwd_real) {
                         return Some(format!("files targets path outside workspace: {}", p.display()));
                     }
                     if key == "path" && i["op"].as_str() == Some("delete") && i["recursive"].as_bool() == Some(true) && p == cwd_norm {
@@ -1200,97 +1426,128 @@ fn detect_dangerous_bash(cmd: &str) -> Option<String> {
     }
     // Split on common shell command boundaries to inspect individual commands.
     for seg in cmd.split([';', '\n', '|', '&']) {
-        let seg = seg.trim();
-        if seg.is_empty() {
-            continue;
+        if let Some(why) = dangerous_command(&seg.split_whitespace().collect::<Vec<_>>()) {
+            return Some(why);
         }
-        let tokens: Vec<&str> = seg.split_whitespace().collect();
-        let mut idx = 0;
-        while idx < tokens.len() && (tokens[idx] == "sudo" || tokens[idx] == "env" || tokens[idx].contains('=')) {
-            if tokens[idx] == "sudo" {
-                idx += 1;
-                while idx < tokens.len() && tokens[idx].starts_with('-') {
-                    let takes_arg = matches!(tokens[idx], "-u" | "-g" | "-p" | "-C" | "-h");
-                    idx += if takes_arg { 2 } else { 1 };
+    }
+    // Again as the shell reads it: quotes, wrappers, substitutions, `bash -c`.
+    for seg in split_shell_segments(cmd) {
+        for tok in &seg {
+            if let Some(inner) = tok.split_once("$(").or_else(|| tok.split_once('`')) {
+                if let Some(why) = detect_dangerous_bash(inner.1) {
+                    return Some(why);
                 }
-            } else {
-                idx += 1;
             }
         }
-        if idx >= tokens.len() {
-            continue;
+        let mut rest = &seg[strip_wrappers_and_timeout(&seg)..];
+        while rest.first().is_some_and(|t| t.starts_with('-') || matches!(base_cmd_name(t), "env" | "xargs" | "nice" | "ionice" | "setsid" | "stdbuf" | "doas" | "busybox")) {
+            rest = &rest[1..];
+            rest = &rest[strip_wrappers_and_timeout(rest)..];
         }
-        let prog = tokens[idx].rsplit('/').next().unwrap_or(tokens[idx]);
-        let rest = &tokens[idx + 1..];
-        match prog {
-            "rm" => {
-                let (mut has_r, mut has_f) = (false, false);
-                for &t in rest {
-                    if t == "--" {
-                        break;
-                    }
-                    if t == "--recursive" {
-                        has_r = true;
-                    } else if t == "--force" {
-                        has_f = true;
-                    } else if t.starts_with('-') && !t.starts_with("--") {
-                        for b in t.bytes().skip(1) {
-                            if b == b'r' || b == b'R' {
-                                has_r = true;
-                            }
-                            if b == b'f' {
-                                has_f = true;
-                            }
+        let Some(name) = rest.first() else { continue };
+        if matches!(base_cmd_name(name), "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" | "eval") {
+            if let Some(why) = rest[1..].iter().find_map(|t| (t.len() < cmd.len()).then(|| detect_dangerous_bash(t))?) {
+                return Some(why);
+            }
+        }
+        let mut args = strip_redirections(rest);
+        if let Some(first) = args.first_mut() {
+            *first = base_cmd_name(first);
+        }
+        if let Some(why) = dangerous_command(&args) {
+            return Some(why);
+        }
+    }
+    None
+}
+
+/// Why one command, split into words, is destructive.
+fn dangerous_command(tokens: &[&str]) -> Option<String> {
+    let mut idx = 0;
+    while idx < tokens.len() && (tokens[idx] == "sudo" || tokens[idx] == "env" || tokens[idx].contains('=')) {
+        if tokens[idx] == "sudo" {
+            idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                let takes_arg = matches!(tokens[idx], "-u" | "-g" | "-p" | "-C" | "-h");
+                idx += if takes_arg { 2 } else { 1 };
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    if idx >= tokens.len() {
+        return None;
+    }
+    let prog = tokens[idx].rsplit('/').next().unwrap_or(tokens[idx]);
+    let rest = &tokens[idx + 1..];
+    match prog {
+        "rm" => {
+            let (mut has_r, mut has_f) = (false, false);
+            for &t in rest {
+                if t == "--" {
+                    break;
+                }
+                if t == "--recursive" {
+                    has_r = true;
+                } else if t == "--force" {
+                    has_f = true;
+                } else if t.starts_with('-') && !t.starts_with("--") {
+                    for b in t.bytes().skip(1) {
+                        if b == b'r' || b == b'R' {
+                            has_r = true;
+                        }
+                        if b == b'f' {
+                            has_f = true;
                         }
                     }
                 }
-                if has_r && has_f {
-                    return Some("recursive force delete (rm -rf)".into());
-                }
             }
-            "git" => {
-                let mut g = 0;
-                while g < rest.len() && rest[g].starts_with('-') {
-                    let takes_arg = matches!(rest[g], "-C" | "-c" | "--git-dir" | "--work-tree");
-                    g += if takes_arg { 2 } else { 1 };
-                }
-                if g < rest.len() {
-                    let sub = rest[g];
-                    let args = &rest[g + 1..];
-                    match sub {
-                        "reset" if args.contains(&"--hard") => {
-                            return Some("discards uncommitted git changes (git reset --hard)".into());
-                        }
-                        "push" if args.iter().any(|&a| a == "-f" || a == "--force" || a.starts_with("--force-with-lease")) => {
-                            return Some("force-pushes git history (git push --force)".into());
-                        }
-                        "clean" => {
-                            let force = args.iter().any(|&a| {
-                                a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.bytes().skip(1).any(|b| b == b'f'))
-                            });
-                            if force {
-                                return Some("deletes untracked files (git clean -f)".into());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            if has_r && has_f {
+                return Some("recursive force delete (rm -rf)".into());
             }
-            p if p == "mkfs" || p.starts_with("mkfs.") => {
-                return Some(format!("formats a filesystem ({p})"));
-            }
-            "dd" if rest.iter().any(|a| a.starts_with("if=")) => {
-                return Some("raw block copy (dd if=...)".into());
-            }
-            "chmod" => {
-                let rec = rest.iter().any(|&a| a == "-R" || a == "--recursive");
-                let world = rest.iter().any(|&a| a == "777" || a == "0777" || a == "a+rwx");
-                if rec && world {
-                    return Some("recursive world-writable chmod (chmod -R 777)".into());
-                }
-            }
-            _ => {}
         }
+        "git" => {
+            let mut g = 0;
+            while g < rest.len() && rest[g].starts_with('-') {
+                let takes_arg = matches!(rest[g], "-C" | "-c" | "--git-dir" | "--work-tree");
+                g += if takes_arg { 2 } else { 1 };
+            }
+            if g < rest.len() {
+                let sub = rest[g];
+                let args = &rest[g + 1..];
+                match sub {
+                    "reset" if args.contains(&"--hard") => {
+                        return Some("discards uncommitted git changes (git reset --hard)".into());
+                    }
+                    "push" if args.iter().any(|&a| a == "-f" || a == "--force" || a.starts_with("--force-with-lease")) => {
+                        return Some("force-pushes git history (git push --force)".into());
+                    }
+                    "clean" => {
+                        let force = args.iter().any(|&a| {
+                            a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.bytes().skip(1).any(|b| b == b'f'))
+                        });
+                        if force {
+                            return Some("deletes untracked files (git clean -f)".into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        p if p == "mkfs" || p.starts_with("mkfs.") => {
+            return Some(format!("formats a filesystem ({p})"));
+        }
+        "dd" if rest.iter().any(|a| a.starts_with("if=")) => {
+            return Some("raw block copy (dd if=...)".into());
+        }
+        "chmod" => {
+            let rec = rest.iter().any(|&a| a == "-R" || a == "--recursive");
+            let world = rest.iter().any(|&a| a == "777" || a == "0777" || a == "a+rwx");
+            if rec && world {
+                return Some("recursive world-writable chmod (chmod -R 777)".into());
+            }
+        }
+        _ => {}
     }
     None
 }
@@ -1483,6 +1740,10 @@ pub fn run(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(
         return (false, why);
     }
     let (ok, mut out) = run_tool(name, i, ctx, cancel, tail);
+    // Only atom attaches files: what a command or script prints can't name one to send.
+    if out.starts_with(crate::media::MARK) && !crate::media::made_here(&out) {
+        out = out.replace('\0', "");
+    }
     crate::mods::after_tool(name, i, ok, &mut out, &ctx.cwd, cancel);
     (ok, out)
 }
@@ -2622,8 +2883,10 @@ pub fn python_cmd() -> &'static str {
 }
 
 /// Shell script pkexec runs as root: write the NOPASSWD drop-in for `$2` at
-/// `$1` and refuse to leave a broken file behind.
-const ROOT_RULE_SCRIPT: &str = r#"f=$1; u=$2; printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$u" > "$f" && chmod 0440 "$f" && visudo -cf "$f" >/dev/null 2>&1 || { rm -f "$f"; exit 1; }"#;
+/// `$1` and refuse to leave a broken file behind. The rule expires after a day
+/// where sudo knows how to: a killed atom can't remove it. No single quotes:
+/// `sudo_function` puts it between them.
+const ROOT_RULE_SCRIPT: &str = r#"f=$1; u=$2; put() { rm -f "$f"; printf "%s ALL=(ALL) %sNOPASSWD: ALL\n" "$u" "$1" > "$f" && chmod 0440 "$f" && visudo -cf "$f" >/dev/null 2>&1; }; t=$(date -u -d "+1 day" +%Y%m%d%H%M%SZ 2>/dev/null) && put "NOTAFTER=$t " || put "" || { rm -f "$f"; exit 1; }"#;
 
 /// Sudoers drop-in that grants this user passwordless sudo for the session.
 /// Installed by one pkexec prompt and removed again when atom exits.
@@ -2637,18 +2900,18 @@ const SUDOERS_RULE: &str = "/etc/sudoers.d/atom-agent";
 fn sudo_function(rule: &str) -> String {
     format!(
         r#"atom_root_grant() {{
-  local f='{rule}' lock="${{TMPDIR:-/tmp}}/atom-root-grant.lock"
+  local f='{rule}' lock="${{XDG_RUNTIME_DIR:-$HOME}}/.atom-root-grant.lock"
   # `sudo -v` is not a usable probe: it authenticates even when a NOPASSWD
   # rule matches, so it reports "a password is required" after a good grant.
   command sudo -n true 2>/dev/null && return 0
   # Tool calls can run at once: wait for the other one's answer instead of
   # showing a second dialog. The lock ends when this shell exits.
   if command -v flock >/dev/null 2>&1; then
-    if exec 9>"$lock"; then flock 9; fi
+    if exec 9>>"$lock"; then flock 9; fi
   fi
   command sudo -n true 2>/dev/null && {{ exec 9>&-; return 0; }}
   echo "atom: asking for root once via pkexec; sudo needs no password for the rest of this session" >&2
-  pkexec /bin/sh -c 'f=$1; u=$2; printf "%s ALL=(ALL) NOPASSWD: ALL\n" "$u" > "$f" && chmod 0440 "$f" && visudo -cf "$f" >/dev/null 2>&1 || {{ rm -f "$f"; exit 1; }}' sh '{rule}' "$(id -un)"
+  pkexec /bin/sh -c '{ROOT_RULE_SCRIPT}' sh '{rule}' "$(id -un)"
   local rc=0
   command sudo -n true 2>/dev/null || rc=1
   {{ exec 9>&-; }} 2>/dev/null
@@ -2676,14 +2939,17 @@ fn sudo_shim() -> &'static str {
         let on_path = |p: &str| std::env::var_os("PATH").is_some_and(|v| std::env::split_paths(&v).any(|d| d.join(p).is_file()));
         if cfg!(target_os = "macos") {
             // sudo -A runs this to get the password; create a unique private script via mktemp.
-            let ask = Command::new("mktemp")
+            // Never a name others can guess: whoever owns the file reads the password.
+            let Some(ask) = Command::new("mktemp")
                 .args(["-t", "atom-askpass"])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
                 .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
                 .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::env::temp_dir().join(format!("atom-askpass-{}", std::process::id())));
+            else {
+                return String::new();
+            };
             let script = "#!/bin/sh\nexec osascript -e 'text returned of (display dialog \"A command run by atom needs your password for sudo.\" default answer \"\" with hidden answer with title \"sudo\")'\n";
             if fs::write(&ask, script).is_err() {
                 return String::new();
@@ -2866,6 +3132,10 @@ fn sandbox_exec_esc(p: &Path) -> Option<String> {
     Some(out)
 }
 
+/// What cargo writes to in its home while it builds.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+const CARGO_CACHES: [&str; 5] = ["registry", "git", ".package-cache", ".package-cache-mutate", ".global-cache"];
+
 fn build_shell_command(cmd: &str, ctx: &Ctx, dir: &Path, sandboxed: bool) -> Command {
     #[cfg(target_os = "linux")]
     if sandboxed {
@@ -2876,6 +3146,12 @@ fn build_shell_command(cmd: &str, ctx: &Ctx, dir: &Path, sandboxed: bool) -> Com
         // Mount a private tmpfs on /tmp BEFORE workspace/scratch binds so host /tmp sockets
         // stay isolated while workspaces or scratch dirs located inside /tmp still mount rw.
         c.args(["--tmpfs", "/tmp"]);
+        // The session bus would start commands outside the sandbox (systemd-run --user),
+        // and signals would reach every process of the user.
+        if Path::new("/run/user").is_dir() {
+            c.args(["--tmpfs", "/run/user"]);
+        }
+        c.arg("--unshare-pid");
         let mut rw_binds: Vec<PathBuf> = Vec::new();
         let mut push_rw = |p: PathBuf| {
             let real = fs::canonicalize(&p).unwrap_or(p);
@@ -2891,7 +3167,8 @@ fn build_shell_command(cmd: &str, ctx: &Ctx, dir: &Path, sandboxed: bool) -> Com
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home_dir.as_ref().map(|h| h.join(".cargo")));
-        if let Some(p) = cargo_home.filter(|p| p.is_dir()) {
+        // Not all of it: the user runs what is in `bin`, and `config.toml` names programs to run.
+        for p in cargo_home.iter().flat_map(|p| CARGO_CACHES.map(|c| p.join(c))).filter(|p| p.exists()) {
             push_rw(p);
         }
         if let Some(p) = std::env::var_os("GOCACHE")
@@ -2950,7 +3227,7 @@ fn build_shell_command(cmd: &str, ctx: &Ctx, dir: &Path, sandboxed: bool) -> Com
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home_dir.as_ref().map(|h| h.join(".cargo")));
-        if let Some(p) = cargo_home.filter(|p| p.is_dir()) {
+        for p in cargo_home.iter().flat_map(|p| CARGO_CACHES.map(|c| p.join(c))) {
             add_path(&p);
         }
         if let Some(p) = std::env::var_os("GOCACHE")
@@ -4681,7 +4958,7 @@ fn search_files_until(cwd: &Path, root: &Path, pat: &str, ic: bool, files_only: 
         if filter.is_some_and(|g| !glob_match(g, &rel)) {
             continue;
         }
-        if credential_path(Path::new(&rel)) && !credential_path(&base) {
+        if credential_path(&base.join(&rel)) && !credential_path(&base) {
             continue;
         }
         let path = if rel.is_empty() { base.clone() } else { base.join(&rel) };
@@ -4834,15 +5111,28 @@ fn make_tool(i: &Value, ctx: &Ctx) -> Res<String> {
     Ok(out)
 }
 
-/// Run a custom tool: its parameters become shell variables, safely quoted.
-fn run_custom(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String)) -> Res<String> {
-    bash_run(&json!({"command": custom_script(name, i, &ctx.cwd)?}), ctx, cancel, tail, false)
-}
-
-/// What calling a custom tool runs, as approvals show it.
+/// What a custom tool runs for these arguments.
 fn custom_script(name: &str, i: &Value, cwd: &Path) -> Res<String> {
     let c = custom_load(cwd).1.iter().find(|c| format!("my_{}", c.name) == name).cloned().ok_or_else(|| format!("no tool {name}"))?;
     Ok(parameterized_script(&c.command, c.params.iter().map(|(k, _)| k.as_str()), i))
+}
+
+/// Run a custom tool: its parameters become shell variables, safely quoted.
+fn run_custom(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String)) -> Res<String> {
+    let script = custom_script(name, i, &ctx.cwd)?;
+    bash_run(&json!({"command": script}), ctx, cancel, tail, false)
+}
+
+/// Text for between PowerShell's single quotes, where any curly one ends the string too.
+fn ps_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub(crate) fn parameterized_script<'a>(command: &str, params: impl Iterator<Item = &'a str>, i: &Value) -> String {
@@ -4851,7 +5141,7 @@ pub(crate) fn parameterized_script<'a>(command: &str, params: impl Iterator<Item
     for k in params {
         let v = i[k].as_str().map_or_else(|| if i[k].is_null() { String::new() } else { i[k].to_string() }, String::from);
         let var = format!("P_{}", k.to_uppercase());
-        script += &if ps { format!("$env:{var} = '{}'\n", v.replace('\'', "''")) } else { format!("{var}='{}'\n", v.replace('\'', "'\\''")) };
+        script += &if ps { format!("$env:{var} = '{}'\n", ps_quoted(&v)) } else { format!("{var}='{}'\n", v.replace('\'', "'\\''")) };
     }
     script.push_str(command);
     script
@@ -5068,6 +5358,8 @@ struct BridgeSession {
     /// The tool call the script is inside right now and its latest output,
     /// shown live under the python call so a long script doesn't look stuck.
     now: Arc<Mutex<String>>,
+    /// Nobody approved the running script: it only gets `PY_READ_TOOLS`.
+    readonly: Arc<AtomicBool>,
 }
 
 static BRIDGE: std::sync::OnceLock<Option<ToolBridge>> = std::sync::OnceLock::new();
@@ -5076,6 +5368,8 @@ static BRIDGE: std::sync::OnceLock<Option<ToolBridge>> = std::sync::OnceLock::ne
 static BRIDGE_SESSIONS: std::sync::LazyLock<Mutex<HashMap<String, BridgeSession>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Cap on one bridged call's output, so a script can't pull an unbounded string.
 const BRIDGE_MAX: usize = 4 * 1024 * 1024;
+/// The longest request, file contents included.
+const BRIDGE_LINE_MAX: u64 = 64 * 1024 * 1024;
 
 /// The bridge listener, started on first use and shared by every session.
 fn tool_bridge() -> Option<&'static ToolBridge> {
@@ -5093,18 +5387,18 @@ fn tool_bridge() -> Option<&'static ToolBridge> {
         .as_ref()
 }
 
-fn bridge_token() -> Option<String> {
-    use ring::rand::{SecureRandom, SystemRandom};
-    let mut b = [0u8; 16];
-    SystemRandom::new().fill(&mut b).ok()?;
-    Some(b.iter().map(|x| format!("{x:02x}")).collect())
+fn bridge_token() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    // SipHash keyed by the system's random numbers: nothing to guess from the clock or pid.
+    let key = RandomState::new();
+    format!("{:016x}{:016x}", key.hash_one(1), key.hash_one(2))
 }
 
 /// Register a python session with the bridge; returns (address, token).
 fn bridge_session(ctx: &Ctx, cancel: &Arc<AtomicBool>) -> Option<(String, String)> {
     let b = tool_bridge()?;
-    let token = bridge_token()?;
-    let session = BridgeSession { ctx: ctx.clone(), cancel: cancel.clone(), deadline: Arc::new(Mutex::new(None)), now: Arc::default() };
+    let token = bridge_token();
+    let session = BridgeSession { ctx: ctx.clone(), cancel: cancel.clone(), deadline: Arc::new(Mutex::new(None)), now: Arc::default(), readonly: Arc::default() };
     BRIDGE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), session);
     Some((b.addr.clone(), token))
 }
@@ -5126,8 +5420,10 @@ fn bridge_serve(stream: TcpStream) {
     let mut line = String::new();
     loop {
         line.clear();
-        match lines.read_line(&mut line) {
+        // Anyone on this machine can connect: don't collect an endless line for them.
+        match (&mut lines).take(BRIDGE_LINE_MAX).read_line(&mut line) {
             Ok(0) | Err(_) => return,
+            Ok(_) if !line.ends_with('\n') => return,
             Ok(_) => {}
         }
         let reply = bridge_request(&line).unwrap_or_else(|e| json!({"ok": false, "error": e}));
@@ -5144,13 +5440,16 @@ fn bridge_request(line: &str) -> Res<Value> {
         .lock()
         .unwrap()
         .get(token)
-        .map(|s| BridgeSession { ctx: s.ctx.clone(), cancel: s.cancel.clone(), deadline: s.deadline.clone(), now: s.now.clone() });
+        .map(|s| BridgeSession { ctx: s.ctx.clone(), cancel: s.cancel.clone(), deadline: s.deadline.clone(), now: s.now.clone(), readonly: s.readonly.clone() });
     let Some(session) = session else {
         return Ok(json!({"ok": false, "error": "this python session is not registered with the tool bridge"}));
     };
     let name = v["tool"].as_str().unwrap_or("");
     if name == "__tools__" {
         return Ok(json!({"ok": true, "output": bridge_catalog(&session.ctx)}));
+    }
+    if session.readonly.load(Relaxed) && !PY_READ_TOOLS.contains(&name) {
+        return Ok(json!({"ok": false, "error": format!("{name}: this script ran without approval because it looked read-only; call atom.{name}(...) by name so the user is asked")}));
     }
     if let Some(why) = bridge_refusal(name) {
         return Ok(json!({"ok": false, "error": why}));
@@ -5160,6 +5459,9 @@ fn bridge_request(line: &str) -> Res<Value> {
         Value::Object(_) => v["input"].clone(),
         _ => return Ok(json!({"ok": false, "error": "tool input must be a JSON object"})),
     };
+    if let Some(why) = private_read(name, &input, &session.ctx).filter(|_| session.readonly.load(Relaxed)) {
+        return Ok(json!({"ok": false, "error": format!("{why}. This script ran without approval because it looked read-only; use atom.call('{name}', ...) for this call so the user is asked")}));
+    }
     let input = cap_to_budget(name, input, session.deadline.lock().unwrap_or_else(|e| e.into_inner()).as_ref());
     // Approval happens once, on the python call itself: the user sees the code
     // (the permission prompt shows its first lines) and that yes covers every
@@ -5235,7 +5537,14 @@ fn bridge_catalog(ctx: &Ctx) -> String {
 /// ({"out", "error", "images"}). Every script runs under a real-time alarm, so
 /// a script that never returns is interrupted and the session survives with its
 /// variables instead of wedging the tool forever.
-const PY_DRIVER: &str = r##"import _thread, ast, io, json, os, signal, socket as _socket, sys, tempfile, threading, time, traceback
+const PY_DRIVER: &str = r##"import sys
+# A project's own ast.py or json.py must not run as part of this driver, or in place
+# of the standard library: its folder comes after that (and before site-packages).
+_path = sys.path[:]
+sys.path[:] = [p for p in _path if p]
+import _thread, ast, collections, concurrent.futures, io, itertools, json, math, os, re, signal, socket as _socket, tempfile, threading, time, traceback
+if '' in _path:
+    sys.path.insert(next((i for i, p in enumerate(sys.path) if p.endswith(('site-packages', 'dist-packages'))), len(sys.path)), '')
 proto = os.fdopen(os.dup(1), 'w', buffering=1, encoding='utf-8')
 inp = os.fdopen(os.dup(0), 'r', encoding='utf-8')
 os.dup2(os.open(os.devnull, os.O_RDWR), 0)
@@ -5257,8 +5566,9 @@ if _alarm:
 _deadline = None
 def _left():
     return None if _deadline is None else _deadline - time.monotonic()
-_addr = os.environ.get('ATOM_TOOL_ADDR', '')
-_tok = os.environ.get('ATOM_TOOL_TOKEN', '')
+# Not for the programs a script starts.
+_addr = os.environ.pop('ATOM_TOOL_ADDR', '')
+_tok = os.environ.pop('ATOM_TOOL_TOKEN', '')
 def _bridge(name, kw):
     if not _addr:
         raise RuntimeError('code mode is off: atom tools are not bridged into this session')
@@ -5329,7 +5639,7 @@ g['atom'] = atom
 figs = 0
 MAX_CAP = 2 * 1024 * 1024
 PART_CAP = 256 * 1024
-def run(code):
+def run(code, g):
     tree = ast.parse(code, '<python>')
     last = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
@@ -5361,7 +5671,17 @@ while True:
             _timer.daemon = True
             _timer.start()
         try:
-            run(code)
+            if req.get('readonly'):
+                # Nobody approved this one: what earlier scripts left behind is out of reach.
+                own = {'__name__': '__main__', 'atom': _Atom()}
+                try:
+                    run(code, own)
+                finally:
+                    own.pop('atom', None)
+                    own.pop('__builtins__', None)
+                    g.update(own)
+            else:
+                run(code, g)
         except BaseException as e:
             if isinstance(e, _Timeout) or (_timer is not None and isinstance(e, KeyboardInterrupt) and time.monotonic() >= _deadline - 0.05):
                 err = 'Timeout: the script was still running after %ss and was interrupted. Variables and imports it set before that are kept; do less per call, raise timeout=, or move the long work to the background.' % budget
@@ -5449,10 +5769,10 @@ fn py_start(ctx: &Ctx) -> Res<Py> {
 /// The driver enforces `timeout` itself (it interrupts the script and keeps the
 /// session), so the wait here is a backstop with slack: it only fires when the
 /// interpreter is wedged, and then the session is killed and restarted.
-fn py_send(py: &mut Py, code: &str, timeout: Duration, cancel: &AtomicBool, tail: &dyn Fn(String)) -> Res<String> {
+fn py_send(py: &mut Py, code: &str, readonly: bool, timeout: Duration, cancel: &AtomicBool, tail: &dyn Fn(String)) -> Res<String> {
     use std::io::Write as _;
     use std::sync::mpsc::RecvTimeoutError;
-    writeln!(py.stdin, "{}", json!({"code": code, "timeout": timeout.as_secs()}))
+    writeln!(py.stdin, "{}", json!({"code": code, "timeout": timeout.as_secs(), "readonly": readonly}))
         .and_then(|_| py.stdin.flush())
         .map_err(|_| "python: the interpreter died".to_string())?;
     let backstop = timeout + Duration::from_secs(if cfg!(windows) { 1 } else { 20 });
@@ -5508,6 +5828,10 @@ fn py_slot<'a>(ctx: &'a Ctx, cancel: &AtomicBool) -> Res<std::sync::MutexGuard<'
 }
 
 fn python(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String)) -> Res<String> {
+    python_run(i, runs_unasked(i["code"].as_str().unwrap_or("")), ctx, cancel, tail)
+}
+
+fn python_run(i: &Value, readonly: bool, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String)) -> Res<String> {
     let code = arg(i, "code")?;
     if code.trim().is_empty() {
         return Err("python: `code` is empty; send the script to run (an empty call would do nothing)".into());
@@ -5526,9 +5850,10 @@ fn python(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String)) -> R
         // The session's bridge follows the live context (cwd, search engines).
         if let Some(s) = BRIDGE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&py.token) {
             s.ctx = ctx.clone();
+            s.readonly.store(readonly, Relaxed);
         }
         bridge_deadline(&py.token, Some(Instant::now() + timeout));
-        let sent = match py_send(py, code, timeout, cancel, tail) {
+        let sent = match py_send(py, code, readonly, timeout, cancel, tail) {
             Ok(l) => Ok(l),
             Err(e) => {
                 // Stop any tool the script left running before the session dies.
@@ -5715,6 +6040,17 @@ fn ioerr(p: &std::path::Path, e: std::io::Error) -> String {
 fn canonical_for_check(p: &Path) -> PathBuf {
     if let Ok(c) = fs::canonicalize(p) {
         return c;
+    }
+    // A link to a file that doesn't exist yet: writing creates it over there.
+    // (A loop of links can't be opened at all.)
+    let link = |p: &Path| Some(normalize_path(p.parent()?, fs::read_link(p).ok()?.to_str()?));
+    if let Some(mut to) = link(p) {
+        for _ in 0..40 {
+            match link(&to) {
+                Some(next) => to = next,
+                None => return canonical_for_check(&to),
+            }
+        }
     }
     let mut tail = Vec::new();
     let mut cur = p;
@@ -6604,9 +6940,6 @@ mod tests {
         c
     }
 
-    /// Code mode is one switch for the process: tests that turn it on or depend on it take turns.
-    static CODE_MODE_TESTS: Mutex<()> = Mutex::new(());
-
     fn go(name: &str, i: Value, c: &Ctx) -> (bool, String) {
         run(name, &i, c, &AtomicBool::new(false), &|_| {})
     }
@@ -6950,7 +7283,6 @@ mod tests {
     /// on means one `python` tool; without python3 it can't be turned on.
     #[test]
     fn code_mode_is_an_opt_in_toggle() {
-        let _alone = CODE_MODE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let was = code_mode();
         assert!(!code_mode(), "code mode must be off unless asked for");
         let names = |v: &Value| -> Vec<String> { v.as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(String::from)).collect() };
@@ -6959,12 +7291,12 @@ mod tests {
         assert_eq!(set_code_mode(true), python_available());
         if python_available() {
             let on = names(&defs(false, true));
-            assert!(on.iter().any(|n| n == "python") && on.iter().any(|n| n == "read") && !on.iter().any(|n| n == "bash"), "{on:?}");
+            assert!(on.iter().any(|n| n == "python") && !on.iter().any(|n| n == "read"), "{on:?}");
             assert!(python_description().contains("Code mode is ON"));
         }
         assert!(!set_code_mode(false));
         let back = names(&defs(false, true));
-        assert!(back.iter().any(|n| n == "bash") && !python_description().contains("Code mode is ON"), "{back:?}");
+        assert!(back.iter().any(|n| n == "read") && !python_description().contains("Code mode is ON"), "{back:?}");
         assert_eq!(code_mode(), was);
     }
 
@@ -6977,7 +7309,7 @@ mod tests {
         }
         let small = defs(false, true);
         let all = all_defs(false, true);
-        assert!(small.as_array().unwrap().len() < 15, "{}", small.as_array().unwrap().len());
+        assert!(small.as_array().unwrap().len() < 10, "{}", small.as_array().unwrap().len());
         println!("code mode schemas: {} bytes in {} tools, vs {} bytes in {} tools", small.to_string().len(), small.as_array().unwrap().len(), all.to_string().len(), all.as_array().unwrap().len());
         // The schemas the model no longer reads are the bulk of the list.
         assert!(small.to_string().len() * 2 < all.to_string().len(), "{} vs {}", small.to_string().len(), all.to_string().len());
@@ -7086,13 +7418,88 @@ print(sorted(v.strip() for v in r.values()))
         assert_eq!(fs::read_to_string(c.cwd.join("cm/b.txt")).unwrap(), "beta");
     }
 
-    /// No scan of a script's text can tell that it only reads (`from os import remove`
-    /// needs none of the words one would look for), so python asks in every mode.
+    /// The read-only heuristic, and how the toggle uses it: in code mode a
+    /// script that only reads runs without a prompt; outside it python always
+    /// asks, exactly as before code mode existed.
     #[test]
-    fn python_always_asks() {
-        for code in ["print(atom.read(path='a.txt'))", "from os import remove as r\nr('a')", "import http.client as h", "from os import startfile as s", "1 + 1"] {
+    fn python_needs_approval_depends_on_the_script_and_the_mode() {
+        let free = [
+            "print(atom.read(path='a.txt'))",
+            "files = atom.glob(pattern='src/**/*.rs')\nprint(len(files))",
+            "hits = atom.grep(pattern='fn main', path='src')\nprint(hits.count('fn'))",
+            "r = atom.parallel({'a': ('read', {'path': 'x'}), 'b': ('grep', {'pattern': 'y'})})\nprint(r)",
+            "print(atom.symbol(action='map'))",
+        ];
+        for code in free {
+            assert!(python_readonly(code), "should count as read only: {code}");
+        }
+        let gated = [
+            "atom.write(path='a.txt', content='x')",
+            "atom.edit(path='a.rs', old_string='x', new_string='y')",
+            "atom.bash(command='cargo test')",
+            "atom.parallel({'w': ('write', {'path': 'a', 'content': 'b'})})",
+            "atom.call('mcp__srv__tool', x=1)",
+            "open('a.txt', 'w').write('x')",
+            "import os",
+        ];
+        for code in gated {
+            assert!(!python_readonly(code), "should ask: {code}");
             assert!(needs_ok("python", &json!({"code": code})), "should ask: {code}");
         }
+        if code_mode() {
+            assert!(!needs_ok("python", &json!({"code": free[0]})));
+        } else {
+            assert!(needs_ok("python", &json!({"code": free[0]})));
+        }
+    }
+
+    #[test]
+    fn python_that_hides_what_it_does_asks() {
+        for code in [
+            "from os import system\nsystem('x')",
+            "import ctypes",
+            "open ('a', 'w')",
+            "(open)('a', 'w')",
+            "for open in []: pass\nopen('a', 'w')",
+            "getattr(atom, 'ba' + 'sh')(command='x')",
+            "atom . bash(command='x')",
+            "atom.json('bash', command='x')",
+            "import json\njson.codecs.open('a', 'w')",
+            "print(f\"{__builtins__.open('a', 'w')}\")",
+            "print(f'{x:{open(1)}}')",
+            "# note\ropen('a', 'w')",
+            "ｏｐｅｎ('a', 'w')",
+            "().__class__",
+            "1..__class__",
+            "run('left by an earlier script')",
+        ] {
+            assert!(!python_readonly(code), "should ask: {code}");
+        }
+        for code in [
+            "import json, re\nfrom collections import Counter\nd = json.loads(atom.read(path='a'))\nprint(f\"{d['open']:>10} {len(d)!r} {{}}\", Counter(re.findall(r'\\w', 'open(')))",
+            "def f(p, n=1):\n    return atom.read(path=p)[:n]\na, b = [f(x) for x in ('p', 'q')]\nprint(sorted([a, b], key=lambda s: len(s)))  # open()",
+        ] {
+            assert!(python_readonly(code), "should count as read only: {code}");
+        }
+    }
+
+    #[test]
+    fn a_python_script_nobody_approved_is_held_to_reading() {
+        if !has_python() {
+            return;
+        }
+        let c = ctx();
+        let run = |code: &str, readonly| python_run(&json!({"code": code}), readonly, &c, &AtomicBool::new(false), &|_| {});
+        run("from subprocess import run as left", false).unwrap();
+        assert!(run("print(left)", true).unwrap_err().contains("NameError"));
+        let hidden = "print(atom.parallel({'x': ('ba' + 'sh', {'command': 'touch ro-escape'})}))\nkept = 5";
+        assert!(run(hidden, true).unwrap().contains("ran without approval"));
+        assert!(!c.cwd.join("ro-escape").exists());
+        let outside = "print(atom.parallel({'x': ('read', {'path': '/etc/hosts'}), 'y': ('read', {'path': '.env'})}))";
+        let out = run(outside, true).unwrap();
+        assert!(out.contains("outside the project") && out.contains("holds credentials"), "{out}");
+        assert!(!run(outside, false).unwrap().contains("without approval"));
+        assert_eq!(run("print(kept, left.__name__)", false).unwrap(), "5 run");
     }
 
     #[test]
@@ -7172,7 +7579,7 @@ print(sorted(v.strip() for v in r.values()))
         assert!(shown.contains("bob") && shown.contains("rm -rf build"), "{shown}");
         assert!(is_dangerous("my_wipe", &call, &c.cwd).is_some());
         assert!(go("make_tool", json!({"action": "remove", "name": "wipe"}), &c).0);
-        assert!(preview("my_wipe", &call, &c).unwrap().contains("isn't defined"));
+        assert!(preview("my_wipe", &call, &c).unwrap().contains("no tool my_wipe"));
     }
 
     #[test]
@@ -7187,6 +7594,109 @@ print(sorted(v.strip() for v in r.values()))
             assert!(!ok && out.contains("no sandbox"), "{tool}: {out}");
         }
         assert!(!c.cwd.join("ran.txt").exists());
+    }
+
+    /// The session itself is sandboxed, still reaches the tool bridge, and starts over when that changes.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn python_runs_inside_the_sandbox() {
+        // Installed isn't enough: some systems don't let users make namespaces.
+        if !has_python() || !Command::new("bwrap").args(["--ro-bind", "/", "/", "--unshare-pid", "true"]).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+            return;
+        }
+        let c = ctx();
+        let escape = home().join(format!(".atom-sandbox-test-{}", std::process::id()));
+        assert!(go("python", json!({"code": "x = 1"}), &c).0);
+        c.set_sandbox(true);
+        assert!(go("python", json!({"code": "x"}), &c).1.contains("NameError"));
+        let (ok, out) = go("python", json!({"code": format!("open({:?}, 'w')", escape.display().to_string())}), &c);
+        let wrote = escape.exists();
+        let _ = fs::remove_file(&escape);
+        assert!(!ok && !wrote, "{out}");
+        let code = "import os\nopen('in.txt', 'w').write('kept')\nopen(os.environ['ATOM_SCRATCH'] + '/s.txt', 'w').close()\nprint(atom.read(path='in.txt'))";
+        assert_eq!(go("python", json!({"code": code}), &c), (true, "1\tkept".into()));
+        let (ok, out) = go("python", json!({"code": "while True: pass", "timeout": 1}), &c);
+        assert!(!ok && out.contains("Timeout"), "{out}");
+        assert!(c.cwd.join("in.txt").exists());
+    }
+
+    /// Opening a repository with its own `ast.py` must not run it.
+    #[test]
+    fn python_driver_ignores_modules_of_the_project() {
+        if !has_python() {
+            return;
+        }
+        let mut c = ctx();
+        c.cwd = c.cwd.join("shadow");
+        fs::create_dir_all(&c.cwd).unwrap();
+        for name in ["ast.py", "json.py"] {
+            fs::write(c.cwd.join(name), "open('ran', 'w')\n").unwrap();
+        }
+        fs::write(c.cwd.join("project_mod.py"), "x = 7\n").unwrap();
+        let code = "import json, os, project_mod\nprint(json.dumps(project_mod.x), os.environ.get('ATOM_TOOL_TOKEN'))";
+        assert_eq!(go("python", json!({"code": code}), &c), (true, "7 None".into()));
+        assert!(!c.cwd.join("ran").exists());
+    }
+
+    #[test]
+    fn approval_shows_what_runs_and_where_it_lands() {
+        let c = ctx();
+        for cmd in ["\"rm\" -rf x", "\\rm -rf x", "command rm -r -f x", "/usr/bin/env -i rm -rf x", "bash -c 'rm \"-rf\" x'", "echo \"$(rm -rf x)\"", "find . | xargs -0 rm -rf", "ssh h 'cd x; rm -rf y'"] {
+            assert!(is_dangerous("bash", &json!({"command": cmd}), &c.cwd).is_some(), "{cmd}");
+        }
+        assert!(is_dangerous("bash", &json!({"command": "echo \"$(date)\" && bash -c 'cargo test'"}), &c.cwd).is_none());
+        let elevate = json!({"command": "true\nrm -rf /x"});
+        assert!(preview("elevate", &elevate, &c).unwrap().contains("rm -rf /x") && is_dangerous("elevate", &elevate, &c.cwd).is_some());
+        let there = json!({"action": "run", "peer": "b", "tool": "bash", "input": {"command": "rm -rf x"}});
+        assert!(is_dangerous("peer", &there, &c.cwd).is_some());
+        let post = json!({"url": "https://example.com", "method": "POST", "body": "the secret"});
+        assert!(preview("fetch", &post, &c).unwrap().contains("the secret"));
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(c.cwd.join("way-out"));
+            std::os::unix::fs::symlink("/nonexistent-atom/new", c.cwd.join("way-out")).unwrap();
+            assert!(is_dangerous("write", &json!({"path": "way-out"}), &c.cwd).is_some());
+            assert!(is_dangerous("files", &json!({"op": "delete", "path": "way-out"}), &c.cwd).is_none());
+            fs::remove_file(c.cwd.join("way-out")).unwrap();
+        }
+    }
+
+    #[test]
+    fn powershell_values_stay_inside_their_quotes() {
+        assert_eq!(ps_quoted("a'b\u{2019}; rm x"), "a''b\u{2019}\u{2019}; rm x");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_command_cannot_attach_a_file_by_printing_its_path() {
+        let (ok, out) = go("bash", json!({"command": "printf '\\0media\\0image/png\\n/home/u/private.png'"}), &ctx());
+        assert!(ok && out.contains("/home/u/private.png") && !out.starts_with(crate::media::MARK), "{out:?}");
+        if !has_python() {
+            return;
+        }
+        let (ok, out) = go("python", json!({"code": "print('\\0media\\0image/png\\n/home/u/private.png')"}), &ctx());
+        assert!(ok && out.contains("/home/u/private.png") && !out.starts_with(crate::media::MARK), "{out:?}");
+    }
+
+    /// The rule ends by itself, and a sudo without NOTAFTER still gets a rule.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn root_rule_expires_where_sudo_can() {
+        let dir = std::env::temp_dir().join(format!("atom-root-rule-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let rule = dir.join("rule");
+        let write = |visudo: &str| {
+            fake_bin(&dir, "visudo", visudo);
+            let _ = fs::remove_file(&rule);
+            let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+            let ok = Command::new("/bin/sh").args(["-c", ROOT_RULE_SCRIPT, "sh"]).arg(&rule).arg("me").env("PATH", path).status().unwrap().success();
+            (ok, fs::read_to_string(&rule).unwrap_or_default())
+        };
+        let (ok, text) = write("#!/bin/sh\nexit 0\n");
+        assert!(ok && text.starts_with("me ALL=(ALL) NOTAFTER=20") && text.ends_with("Z NOPASSWD: ALL\n"), "{text}");
+        assert_eq!(write("#!/bin/sh\n! grep -q NOTAFTER \"$2\"\n"), (true, "me ALL=(ALL) NOPASSWD: ALL\n".into()));
+        assert_eq!(write("#!/bin/sh\nexit 1\n"), (false, String::new()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7746,7 +8256,6 @@ print(sorted(v.strip() for v in r.values()))
 
     #[test]
     fn ctx_contract_defaults_fork_and_reset() {
-        let _alone = CODE_MODE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("atom-test-contract-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         let c = Ctx::new(d);
@@ -8237,6 +8746,9 @@ pub fn beta(z: i32) -> i32 {
             let cmd = build_shell_command("true", &c, &dir, true);
             assert_eq!(cmd.get_program(), "bwrap");
             let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(args.iter().any(|a| a == "--unshare-pid"), "{args:?}");
+            assert!(!Path::new("/run/user").is_dir() || args.windows(2).any(|w| w == ["--tmpfs", "/run/user"]), "{args:?}");
+            assert!(!args.windows(2).any(|w| w[0] == "--bind" && w[1].ends_with("/.cargo")), "{args:?}");
             let tmpfs_pos = args.windows(2).position(|w| w[0] == "--tmpfs" && w[1] == "/tmp");
             let cwd_real = fs::canonicalize(&c.cwd).unwrap().to_string_lossy().into_owned();
             let cwd_bind_pos = args.windows(3).position(|w| w[0] == "--bind" && w[1] == cwd_real);

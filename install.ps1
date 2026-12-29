@@ -5,7 +5,7 @@
     # .NET defaults can't negotiate TLS 1.2 with GitHub.
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $version = '0.3.11'
+    $version = '0.3.12'
     $base = "https://github.com/riz3y0/atom/releases/download/v$version"
     # x64 PowerShell emulated on ARM64 sees AMD64 in its own environment; the
     # machine-wide value in the registry names the native architecture.
@@ -14,6 +14,15 @@
     try { $arch += [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() } catch {}
     $asset = if ($arch -contains 'ARM64') { 'atom-windows-arm64.exe' } else { 'atom-windows-x86_64.exe' }
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'Atom needs 64-bit Windows.' }
+    # Whether atom's release key signed $data. CI runs these lines too.
+    $signed = { param([byte[]]$data, [byte[]]$signature)
+        $key = New-Object Security.Cryptography.RSAParameters
+        $key.Modulus = [Convert]::FromBase64String('zYpDvBko8ouUXBcBnFhKbckwq5I63msfOO2W0f6Q31sa+nJPPGSlmWZLKnbWJbJG2rhHnl4VxtjMLHlmY3IAPqQdAlDH5d+kIkdsORf2auBQEzuZ7WOl2b+acDMkCUCxdK+XnQA5o8u6cy1kiPl8aVLPc5Lz0Hx+xETFiblNW+d9net1KpRhHBoyvXO0VS0oRD1XSiWr90kHbhGthrDJhhQfCvcfCXk5hvfraD/a7wqKigpTtYFGhEjjO5kuj2FntjfggTIxIy0+H90gpjI3FnRO0p3hGeN+3mHiRPo2VRY9XVfFUMpwYKIQCB3flscl8oaq7LTeKfZevUqhl8X8BkooFUl5Q/mOw3wRplmkDaBp1GuUKAnlmOQO3kZ7z+12WzOUzX1wu9zzf+UaqWw++R94fjnsSAdGugd81txOSHPo5V7cTduIuARC99RDi/aDOwtT+GrNc8uuGkrJHgUz+GftApptL1MA/YIgggiaNjKOydVm3SxP3KormbRbtYL/')
+        $key.Exponent = [byte[]](1, 0, 1)
+        $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+        $rsa.ImportParameters($key)
+        $rsa.VerifyData($data, 'SHA256', $signature)
+    }
     $dir = if ($env:ATOM_INSTALL_DIR) { $env:ATOM_INSTALL_DIR } else { Join-Path $HOME '.local\bin' }
     if (-not [IO.Path]::IsPathRooted($dir)) { throw 'ATOM_INSTALL_DIR must be an absolute path.' }
     [IO.Directory]::CreateDirectory($dir) | Out-Null
@@ -21,7 +30,10 @@
     $tmp = Join-Path $dir ([guid]::NewGuid().ToString() + '.exe')
     try {
         $manifest = (Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS").Content
-        if ($manifest -is [byte[]]) { $manifest = [Text.Encoding]::UTF8.GetString($manifest) }
+        if ($manifest -is [string]) { $manifest = [Text.Encoding]::UTF8.GetBytes($manifest) }
+        $signature = (Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS.sig").Content
+        if (-not (& $signed $manifest $signature)) { throw "SHA256SUMS isn't signed by Atom's release key." }
+        $manifest = [Text.Encoding]::UTF8.GetString($manifest)
         $pattern = '(?m)^([a-fA-F0-9]{64}) +'+[regex]::Escape($asset)+'\r?$'
         if ($manifest -notmatch $pattern) { throw 'Missing checksum for Atom.' }
         $expected = $Matches[1]

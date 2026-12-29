@@ -2,12 +2,17 @@
 //! install it in place.
 //!
 //! Releases come from the same GitHub repository, asset names and `SHA256SUMS`
-//! manifest that `install.sh` and `install.ps1` use, and the downloaded binary
-//! must report the new version before it replaces the running one.
+//! manifest that `install.sh` and `install.ps1` use. The manifest must carry a
+//! signature by the release key, which never leaves the maintainer's computer
+//! (`scripts/sign-release.sh`), so a changed release on GitHub installs nothing.
+//! The binary must also report the new version before it replaces the running
+//! one: an old signed release can't pass as a new one.
 
 use crate::Res;
 use ring::digest::{SHA256, digest};
+use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -15,6 +20,9 @@ use std::time::Duration;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const API: &str = "https://api.github.com/repos/riz3y0/atom/releases/latest";
 const ASSETS: &str = "https://github.com/riz3y0/atom/releases/download";
+
+/// The public half of the release key (PKCS#1 DER); the installers carry it too.
+const RELEASE_KEY: &[u8] = include_bytes!("../release/key.der");
 
 pub fn run() -> Res<()> {
     let latest = latest_tag()?;
@@ -32,8 +40,11 @@ pub fn run() -> Res<()> {
     let tmp = exe.with_file_name(format!(".atom-update-{}", std::process::id()));
     let _guard = Guard(tmp.clone());
 
-    download(&format!("{ASSETS}/{latest}/{asset}"), &tmp)?;
     let sums = fetch(&format!("{ASSETS}/{latest}/SHA256SUMS"))?;
+    let signature = fetch(&format!("{ASSETS}/{latest}/SHA256SUMS.sig")).map_err(|e| format!("{e}; without its signature the release isn't installed"))?;
+    verify_signature(&sums, &signature)?;
+    let sums = String::from_utf8(sums).map_err(|_| "SHA256SUMS isn't text")?;
+    download(&format!("{ASSETS}/{latest}/{asset}"), &tmp)?;
     verify(&tmp, &sums, asset)?;
     check_runs(&tmp, &latest)?;
     swap(&tmp, &exe)?;
@@ -44,7 +55,7 @@ pub fn run() -> Res<()> {
 /// The published tag for the newest release, e.g. `v0.2.5`.
 fn latest_tag() -> Res<String> {
     let body = fetch(API)?;
-    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("unreadable GitHub response: {e}"))?;
+    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("unreadable GitHub response: {e}"))?;
     v["tag_name"]
         .as_str()
         .map(str::trim)
@@ -53,7 +64,7 @@ fn latest_tag() -> Res<String> {
         .ok_or_else(|| "GitHub response has no tag_name".to_string())
 }
 
-fn fetch(url: &str) -> Res<String> {
+fn fetch(url: &str) -> Res<Vec<u8>> {
     let resp = http()
         .get(url)
         .set("accept", "application/vnd.github+json")
@@ -63,7 +74,15 @@ fn fetch(url: &str) -> Res<String> {
     if resp.status() != 200 {
         return Err(format!("{url} returned HTTP {}", resp.status()));
     }
-    resp.into_string().map_err(|e| format!("cannot read {url}: {e}"))
+    let mut out = vec![];
+    resp.into_reader().take(4 << 20).read_to_end(&mut out).map_err(|e| format!("cannot read {url}: {e}"))?;
+    Ok(out)
+}
+
+fn verify_signature(sums: &[u8], signature: &[u8]) -> Res<()> {
+    UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, RELEASE_KEY)
+        .verify(sums, signature)
+        .map_err(|_| "SHA256SUMS isn't signed by atom's release key; nothing was installed".into())
 }
 
 fn download(url: &str, dest: &Path) -> Res<()> {
@@ -148,6 +167,7 @@ fn http() -> &'static crate::http::Client {
                 .proxy(crate::http::env_proxy())
                 .tls_config(crate::http::tls())
                 .http_status_as_error(false)
+                .https_only(true)
                 .timeout_connect(Some(Duration::from_secs(15)))
                 .timeout_global(Some(Duration::from_secs(600)))
                 .user_agent(concat!("atom/", env!("CARGO_PKG_VERSION")))
@@ -301,6 +321,14 @@ mod tests {
             Some("eeeeffff00001111eeeeffff00001111eeeeffff00001111eeeeffff00001111")
         );
         assert_eq!(expected_digest(sums, "atom-windows-x86_64.exe"), None);
+    }
+
+    #[test]
+    fn only_the_release_key_signs() {
+        let (text, sig) = (include_bytes!("../release/sample.txt"), include_bytes!("../release/sample.sig"));
+        verify_signature(text, sig).unwrap();
+        assert!(verify_signature(b"signed by someone else\n", sig).is_err());
+        assert!(verify_signature(text, &[]).is_err());
     }
 
     #[test]

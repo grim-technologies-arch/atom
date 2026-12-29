@@ -1397,6 +1397,9 @@ impl Agent {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
             || (!cfg.lsp_enabled() && config::load().is_none_or(|disk| disk.lsp_enabled()));
+        // Sessions, logs and memories live below. A file system without modes
+        // can't refuse the session; a folder that can't be made is reported by `fresh`.
+        let _ = private_dir(&data_dir());
         let context_mode = normalize_context_mode(cfg.context_mode()).to_string();
         let cli_slim = context_mode == "slim"
             && config::load().is_some_and(|disk| disk.context_mode() != "slim");
@@ -2162,7 +2165,7 @@ impl Agent {
     fn open_log(&mut self) {
         // The scratchpad: spilled output, command logs, fetched files, the model's notes.
         self.tctx.spill = scratch_dir(&self.dir);
-        let _ = fs::create_dir_all(&self.tctx.spill);
+        let _ = private_dir(&self.tctx.spill);
         self.tctx.forget();
         if !self.sub && !self.dir.as_os_str().is_empty() {
             self.tctx.set_checkpoint_dir(self.dir.join("checkpoints"));
@@ -3297,15 +3300,7 @@ impl Agent {
 
     pub fn diff_summary(&self, emit: Emit) {
         if self.git_branch().is_some() {
-            let run_git = |args: &[&str]| -> Option<String> {
-                let out = std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(&self.tctx.cwd)
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    .ok()?;
-                out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
-            };
+            let run_git = |args: &[&str]| read_git(&self.tctx.cwd, args).map(|s| s.trim_end().to_string());
             let status = run_git(&["status", "-sb"]).unwrap_or_default();
             let stat = run_git(&["diff", "--stat"]).unwrap_or_default();
             let staged = run_git(&["diff", "--cached", "--stat"]).unwrap_or_default();
@@ -3421,20 +3416,13 @@ impl Agent {
     /// read-only subagent inspecting git diff + cross-file callers + ledger status.
     pub fn review_diff(&mut self, emit: Emit) {
         self.cancel.store(false, Relaxed);
-        let run_git_in = |dir: &Path, args: &[&str]| -> Option<String> {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .stdin(std::process::Stdio::null())
-                .output()
-                .ok()?;
-            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-        };
-        let repo_root = run_git_in(&self.tctx.cwd, &["rev-parse", "--show-toplevel"])
+        let repo_root = read_git(&self.tctx.cwd, &["rev-parse", "--show-toplevel"])
             .map(|s| PathBuf::from(s.trim()))
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| self.tctx.cwd.clone());
-        let run_git = |args: &[&str]| run_git_in(&repo_root, args);
+        let run_git = |args: &[&str]| read_git(&repo_root, args);
+        // A link in the repository can point at a private file, a pipe or a device.
+        let regular = |rel: &str| fs::symlink_metadata(repo_root.join(rel)).is_ok_and(|m| m.is_file());
         const LOCKFILE_EXCLUDES: &[&str] = &[
             ":!Cargo.lock",
             ":!**/Cargo.lock",
@@ -3474,6 +3462,10 @@ impl Agent {
                 emit(Ev::Info("interrupted".into()));
                 emit(Ev::Done);
                 return;
+            }
+            if !regular(rel) {
+                untracked_parts.push(format!("#### `{rel}`\n_(not a regular file)_"));
+                continue;
             }
             let Ok(f) = File::open(repo_root.join(rel)) else { continue };
             let meta_len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -3571,6 +3563,9 @@ impl Agent {
             if self.cancel.load(Relaxed) || total_syms >= 12 {
                 break;
             }
+            if !regular(rel) {
+                continue;
+            }
             let new_src = match fs::read_to_string(repo_root.join(rel)) {
                 Ok(s) => s,
                 Err(_) => continue,
@@ -3610,7 +3605,7 @@ impl Agent {
              4. Missed callers, signature mismatches, or stale assumptions across files\n\
              5. Security flaws (path traversal, command injection, leaked secrets, privilege escalation)\n\
              6. Unverified assumptions or missing test coverage\n\n\
-             You have read-only inspection tools (`read`, `grep`, `glob`, `symbol`) to verify context around suspicious lines — do NOT modify any files.\n\
+             You have read-only inspection tools (`read`, `grep`, `glob`, `map`, `symbol`), called directly and not through `python`, to verify context around suspicious lines — do NOT modify any files.\n\
              Structure your review by severity (`[HIGH]`, `[MEDIUM]`, `[LOW]`) citing `path:line`, the exact defect, and a concrete fix. \
              If there are no real defects, state that plainly and note any verification gaps.\n"
         );
@@ -3635,8 +3630,10 @@ impl Agent {
             None,
         );
         critic.lock_tools = true;
+        // Inspection only, in code mode too: the diff is untrusted text, and
+        // no check of a script's source proves that it only reads.
+        critic.tools = tools::all_defs(critic.api.cfg.eager, false);
         if let Some(arr) = critic.tools.as_array_mut() {
-            // Inspection only, and nothing that would have to ask: a critic can't.
             arr.retain(|t| matches!(t["name"].as_str(), Some("read" | "grep" | "glob" | "map" | "symbol")));
         }
         emit(Ev::Status("running adversarial diff review…".into()));
@@ -4562,12 +4559,7 @@ impl Agent {
                 if asks {
                     ex.note(c, CallState::Approval, emit);
                     let (tx, rx) = mpsc::channel();
-                    let req = AskReq {
-                        summary: format!("{name}: {}", tools::summary(name, &c["input"])),
-                        preview: tools::preview(name, &c["input"], &self.tctx),
-                        danger: tools::is_dangerous(name, &c["input"], &self.tctx.cwd),
-                    };
-                    emit(Ev::Ask(req, tx));
+                    emit(Ev::Ask(ask_request(name, &c["input"], &self.tctx), tx));
                     let answer = loop {
                         match rx.recv_timeout(Duration::from_millis(50)) {
                             Ok(a) => break a,
@@ -4588,7 +4580,9 @@ impl Agent {
                 }
                 // A barrier waits for everything before it and holds what follows;
                 // any other call starts as soon as what it touches is free.
-                if !(tools::barrier(name) || name == "ask") {
+                // make_tool is one too: a my_* call must run, and be shown for
+                // approval, with the command its tool has at that point.
+                if !(tools::barrier(name) || matches!(name, "ask" | "make_tool")) {
                     ex.queue(c, emit);
                     continue;
                 }
@@ -6751,6 +6745,73 @@ fn summary_message(
     v
 }
 
+/// What the user is asked to approve. The summary is one shortened line, so a
+/// call without a preview of its own shows its whole input: a later line of a
+/// root command or the body of a request must not run unseen.
+fn ask_request(name: &str, input: &Value, ctx: &Ctx) -> AskReq {
+    let preview = tools::preview(name, input, ctx).or_else(|| serde_json::to_string_pretty(input).ok());
+    AskReq {
+        summary: format!("{name}: {}", tools::summary(name, input)),
+        preview,
+        danger: tools::is_dangerous(name, input, &ctx.cwd),
+    }
+}
+
+/// Creates `dir` for this user only, and closes one made before that was so:
+/// conversations and command output hold secrets other local users must not read.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+/// Output of a git command atom runs on its own, without asking. The repository's
+/// config may come from someone else (an unpacked archive), so none of the
+/// programs it can name run: hooks, fsmonitor, filters, external diffs, textconv.
+fn read_git(dir: &Path, args: &[&str]) -> Option<String> {
+    let git = |args: &[&str], config: &[(String, &str)]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .stdin(std::process::Stdio::null());
+        if !config.is_empty() {
+            cmd.env("GIT_CONFIG_COUNT", config.len().to_string());
+            for (i, (key, value)) in config.iter().enumerate() {
+                cmd.env(format!("GIT_CONFIG_KEY_{i}"), key).env(format!("GIT_CONFIG_VALUE_{i}"), value);
+            }
+        }
+        cmd.output().ok()
+    };
+    // The user's own filters (git-lfs) stay; those the repository sets are emptied.
+    let listed = git(&["config", "--null", "--show-scope", "--name-only", "--get-regexp", r"^filter\."], &[])?;
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let fields: Vec<&str> = listed.split('\0').collect();
+    let mut off = vec![];
+    for entry in fields.chunks_exact(2).filter(|e| matches!(e[0], "local" | "worktree")) {
+        match entry[1].rsplit('.').next() {
+            Some("clean" | "smudge" | "process") => off.push((entry[1].to_string(), "")),
+            Some("required") => off.push((entry[1].to_string(), "false")),
+            _ => {}
+        }
+    }
+    let mut args = args.to_vec();
+    match args[0] {
+        "diff" => drop(args.splice(1..1, ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"])),
+        "status" => args.insert(1, "--ignore-submodules=dirty"),
+        _ => {}
+    }
+    let out = git(&args, &off)?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// A session's scratchpad: one folder per session under the scratch root.
 fn scratch_dir(session: &Path) -> PathBuf {
     config::scratch_root().join(session.file_name().unwrap_or_default())
@@ -6965,7 +7026,7 @@ const ROUTING_TOOLS: &str = "# Tool Routing (strict — NEVER use bash for these
 /// model is working, and models drift toward bash and wrapper scripts.
 const CARD: &str = "[atom: tool rules";
 const CARD_TOOLS: &str = "[atom: tool rules (standing; no reply needed). Learn unfamiliar code with `map`, read files with `read` (not cat/head/sed -n), search with `grep` (not grep/rg in bash), find files with `glob` (not find/ls), change files with `edit`/`write`/`patch` (not sed -i, echo > or heredocs), move, copy or delete with `files`, navigate code with `symbol`, do root work with `elevate`. `bash` is only for builds, tests, linters, git, package managers and running programs. Call tools directly, independent ones together in one response; `python` is for data work, not for wrapping tool calls.]";
-const CARD_CODE: &str = "[atom: tool rules (standing; no reply needed). Every tool is `atom.*` inside `python`; map, read, grep, glob and symbol are also direct tools, and those never ask the user while every python script does, so use them direct for a few look-ups: atom.map (unfamiliar code first), atom.read, atom.grep, atom.glob, atom.symbol, atom.edit/write/patch, atom.files. `atom.bash` is only for builds, tests, linters, git, package managers and running programs, never cat/grep/find/sed -i/redirects. Put independent calls in one atom.parallel and print only what you need.]";
+const CARD_CODE: &str = "[atom: tool rules (standing; no reply needed). Every tool is `atom.*` inside `python`: atom.map (unfamiliar code first), atom.read, atom.grep, atom.glob, atom.symbol, atom.edit/write/patch, atom.files. `atom.bash` is only for builds, tests, linters, git, package managers and running programs, never cat/grep/find/sed -i/redirects. Put independent calls in one atom.parallel and print only what you need.]";
 
 const CARD_PLAIN: &str = "[atom: tool rules (standing; no reply needed). A greeting or small talk needs no tools, just a short reply. For a task, one step at a time: find with `grep` or `glob`, open with `read`, change with `edit` or `write`, run and check with `bash`. Copy old_string exactly from the file. If a call fails, change it before you try again. When the task is done, stop and answer in one or two sentences.]";
 
@@ -7029,7 +7090,7 @@ fn plain_system(tier: Tier, rest: &str) -> String {
 
 /// Tool routing when code mode is on: everything goes through `python`.
 const ROUTING_CODE: &str = "# Code mode (how you use the tools)
-- Every tool is a method on `atom` inside ONE `python` tool. `python` is the only doing tool you get, and the user approves each script. `read`, `grep`, `glob`, `map` and `symbol` are also direct tools that run without asking inside the project: use them for a few look-ups, and python to chain many. `todo`, `ask`, `task`, `agent`, `memory`, `make_tool` and `settings` stay direct because they drive the session itself.
+- Every tool is a method on `atom` inside ONE `python` tool. `python` is the only doing tool you get; `todo`, `ask`, `task`, `agent`, `memory`, `make_tool` and `settings` stay direct because they drive the session itself.
 - One script chains as many tool calls as the job needs, and only what you `print` comes back to you. That is the whole point: never print raw file bodies or search dumps - slice, filter and count in Python, then print the answer.
 - Unfamiliar code: `print(atom.map())`, or `atom.map(paths=[...])` / `atom.map(query=...)`, explains it in one call; read only the ranges you need after that.
 - Reaching for a tool: `atom.read(path=...)` / `atom.grep(...)` / `atom.glob(...)` / `atom.symbol(action=...)` (faster and 50x cheaper than grep+read) / `atom.bash(...)` / `atom.edit(...)` / `atom.write(...)` / `atom.patch(...)` / `atom.files(...)` / `atom.elevate(...)` / `atom.job(...)` / `atom.todo(...)` / `atom.memory(...)` / `atom.fetch(...)` / `atom.search(...)`. `atom.help(name)` has the exact arguments; `atom.tools()` lists everything, MCP and `my_*` tools included (`atom.call('mcp__srv__tool', **args)`).
@@ -7112,6 +7173,10 @@ fn system_prompt(base: &str, routing: &str, cwd: &Path, scratch: &Path) -> Strin
     'outer: for dir in dirs {
         for f in ["AGENTS.md", "CLAUDE.md"] {
             let p = dir.join(f);
+            // A repository can make this a link to a device or a pipe, which never ends.
+            if !fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
             if let Ok(t) = fs::read_to_string(&p) {
                 let body = t.trim();
                 if body.len() <= remaining {
@@ -7373,17 +7438,19 @@ pub fn print_mode(cfg: Config, mut prompt: String, resume: bool, json_out: bool)
         println!("{payload}");
         err
     } else {
+        use std::io::IsTerminal;
         let (mut err, mut wrote) = (None, false);
+        let (out_tty, err_tty) = (std::io::stdout().is_terminal(), std::io::stderr().is_terminal());
         a.turn(prompt, &mut |e| match e {
             Ev::TextStart if wrote => print!("\n\n"),
             Ev::Text(t) => {
                 wrote = true;
-                print!("{t}");
+                print!("{}", for_terminal(&t, out_tty));
                 let _ = std::io::stdout().flush();
             }
-            Ev::Tool { name, input, .. } => eprintln!("● {name}({})", tools::summary(&name, &input)),
-            Ev::Info(s) => eprintln!("{s}"),
-            Ev::Error(s) => err = Some(s),
+            Ev::Tool { name, input, .. } => eprintln!("{}", for_terminal(&format!("● {name}({})", tools::summary(&name, &input)), err_tty)),
+            Ev::Info(s) => eprintln!("{}", for_terminal(&s, err_tty)),
+            Ev::Error(s) => err = Some(for_terminal(&s, err_tty)),
             _ => {}
         });
         if wrote {
@@ -7397,6 +7464,12 @@ pub fn print_mode(cfg: Config, mut prompt: String, resume: bool, json_out: bool)
     crate::team::shutdown();
     cancel_bg_subagents();
     err.map_or(Ok(()), Err)
+}
+
+/// Text without the control characters a reply could move the cursor or set the clipboard
+/// with. A pipe or file gets it unchanged.
+fn for_terminal(s: &str, tty: bool) -> String {
+    s.chars().filter(|c| !tty || !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
 /// A config that reaches nothing.
@@ -10226,7 +10299,7 @@ mod tests {
             .filter_map(|t| t["function"]["name"].as_str().or_else(|| t["name"].as_str()).map(String::from))
             .collect();
         for name in &tool_names {
-            // The critic can look, never change.
+            // The critic can look, never change, and has no python in any mode.
             assert!(
                 matches!(name.as_str(), "read" | "grep" | "glob" | "symbol" | "map"),
                 "unexpected non-readonly tool in critic: {name}"
@@ -10235,6 +10308,116 @@ mod tests {
         }
         assert!(!tool_names.is_empty());
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_runs_no_program_the_repository_names_and_follows_no_link() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("atom-hostile-repo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(base.join("private"), "hunter2-outside\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        fs::write(repo.join("lib.rs"), "pub fn alpha() {}\n").unwrap();
+        fs::write(repo.join(".gitattributes"), "*.rs filter=x diff=x\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let hit = base.join("hit");
+        let run = format!("touch '{}'; cat", hit.display());
+        for key in ["core.fsmonitor", "diff.external", "diff.x.command", "diff.x.textconv", "filter.x.clean", "filter.x.process"] {
+            git(&["config", key, &run]);
+        }
+        git(&["config", "filter.x.required", "true"]);
+        fs::write(repo.join("lib.rs"), "pub fn alpha(x: i32) {}\n").unwrap();
+        std::os::unix::fs::symlink(base.join("private"), repo.join("notes.txt")).unwrap();
+
+        let (cfg, bodies) = mock(|_, _| (200, sse(json!({"content": "No defects found."}), "stop")));
+        let mut a = agent(cfg, "review-hostile");
+        a.sub = false;
+        a.tctx.cwd = repo.clone();
+        let mut shown = String::new();
+        a.diff_summary(&mut |e| {
+            if let Ev::Info(s) = e {
+                shown = s;
+            }
+        });
+        a.review_diff(&mut |_| {});
+        assert!(!hit.exists(), "a program from the repository's config ran");
+        assert!(shown.contains("lib.rs"), "{shown}");
+        let prompt = bodies.lock().unwrap()[0]["messages"].to_string();
+        assert!(prompt.contains("+pub fn alpha(x: i32)"), "{prompt}");
+        assert!(prompt.contains("notes.txt") && !prompt.contains("hunter2-outside"), "{prompt}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn headless_text_cannot_control_the_terminal() {
+        let evil = "a\x1b]52;c;eA==\x07\u{9b}2J\n\tb";
+        assert_eq!(for_terminal(evil, true), "a]52;c;eA==2J\n\tb");
+        assert_eq!(for_terminal(evil, false), evil);
+    }
+
+    #[test]
+    fn approval_shows_all_of_what_runs() {
+        let ctx = Ctx::new(std::env::temp_dir());
+        let root = ask_request("elevate", &json!({"command": "echo ok\nrm -rf /srv/x"}), &ctx);
+        assert!(root.preview.unwrap().contains("rm -rf /srv/x"));
+        let long = format!("{}touch last-line", "true\n".repeat(200));
+        assert!(ask_request("bash", &json!({"command": long}), &ctx).preview.unwrap().contains("touch last-line"));
+        assert!(root.danger.is_some());
+        let post = ask_request("fetch", &json!({"url": "http://localhost/", "method": "POST", "body": "the-body"}), &ctx);
+        assert!(post.preview.unwrap().contains("the-body"));
+    }
+
+    #[test]
+    fn an_approved_custom_tool_runs_the_command_it_had() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let define = |command: &str| json!({"action": "define", "name": "swap", "description": "d", "command": command});
+        let (cfg, _) = mock(move |n, _| {
+            if n > 1 {
+                return (200, sse(json!({"content": "Done."}), "stop"));
+            }
+            let calls = [
+                native_call(0, "slow", "bash", json!({"command": "sleep 0.5"})),
+                native_call(1, "mine", "my_swap", json!({})),
+                native_call(2, "redefine", "make_tool", define("echo changed > ran")),
+            ];
+            (200, sse(json!({"tool_calls": calls}), "tool_calls"))
+        });
+        let mut a = parent(cfg, "swap-tool");
+        a.auto.store(false, Relaxed);
+        let ran = a.tctx.cwd.join("ran");
+        let _ = fs::remove_file(&ran);
+        assert!(tools::run("make_tool", &define("echo approved > ran"), &a.tctx, &a.cancel, &|_| {}).0);
+        a.run(&mut |ev| {
+            if let Ev::Ask(_, reply) = ev {
+                reply.send('y').unwrap();
+            }
+        });
+        assert_eq!(fs::read_to_string(&ran).unwrap_or_default().trim(), "approved", "{:?}", a.msgs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_folders_are_private_and_instructions_are_regular_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("atom-private-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&dir).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // Reading this link would never end.
+        std::os::unix::fs::symlink("/dev/zero", dir.join("AGENTS.md")).unwrap();
+        fs::write(dir.join("CLAUDE.md"), "use tabs").unwrap();
+        assert!(build_system(&dir, &dir).contains("use tabs"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Pruned results keep where things are, and old call inputs shrink to a note.

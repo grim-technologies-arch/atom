@@ -62,6 +62,31 @@ pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
+/// Roots whose servers may run the project's own code; `None` stands for all of them.
+static TRUSTED: Mutex<Option<Vec<PathBuf>>> = Mutex::new(Some(Vec::new()));
+
+/// The user approves everything (`--yolo`): any server may start.
+#[allow(dead_code)]
+pub fn trust_all() {
+    *TRUSTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn trust(root: &Path) {
+    if let Some(roots) = &mut *TRUSTED.lock().unwrap_or_else(|e| e.into_inner()) {
+        if !roots.iter().any(|r| r == root) {
+            roots.push(root.to_path_buf());
+        }
+    }
+}
+
+/// Some servers run what the project brings along just by opening it: rust-analyzer build
+/// scripts and proc macros, typescript-language-server the project's own `typescript`, zls
+/// `build.zig`. Queries never ask the user, so these wait for a first approved edit.
+fn may_start(root: &Path, server_id: &str) -> bool {
+    !matches!(server_id, "rust-analyzer" | "typescript-language-server" | "zls")
+        || TRUSTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|roots| roots.iter().any(|r| r == root))
+}
+
 /// Whether a supported language server binary is installed on PATH for `path`'s extension.
 #[allow(dead_code)]
 pub fn has_server_for(path: &Path) -> bool {
@@ -81,6 +106,7 @@ pub fn after_file_change(cwd: &Path, path: &Path) -> Option<String> {
     let abs_path = resolve_abs_path(cwd, path);
     let (lang, spec) = detect_server_for_path(&abs_path)?;
     let root = find_workspace_root(&abs_path, cwd, lang.root_markers);
+    trust(&root);
     // Not ready yet: no diagnostics this time rather than stalling the edit.
     let client = get_or_start_client(&root, &spec, Duration::ZERO).ok()?;
 
@@ -325,7 +351,7 @@ pub fn status(cwd: &Path) -> String {
     };
 
     if active.is_empty() {
-        out.push_str("active: none (starts lazily on first edit or query)\n");
+        out.push_str("active: none (starts lazily on first edit or query; servers that run project code wait for an edit)\n");
     } else {
         out.push_str("active:\n");
         for (key, client) in &active {
@@ -562,7 +588,8 @@ pub(crate) fn find_in_path(bin: &str) -> Option<PathBuf> {
 
 fn search_path_dirs(path_env: &OsString, bin: &str) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_env) {
-        if dir.as_os_str().is_empty() {
+        // Relative entries (`.`, `node_modules/.bin`) would run programs of the opened project.
+        if !dir.is_absolute() {
             continue;
         }
         #[cfg(windows)]
@@ -1758,6 +1785,8 @@ fn get_or_start_client(root: &Path, spec: &ServerSpec, wait: Duration) -> Res<Ar
             }
             if let Some(gate) = reg.starting.get(&key) {
                 gate.clone()
+            } else if !may_start(&key.root, &key.server_id) {
+                return Err(format!("{} starts after the first approved edit", spec.id));
             } else {
                 let gate = Arc::new((Mutex::new(false), Condvar::new()));
                 reg.starting.insert(key.clone(), gate.clone());
@@ -2510,6 +2539,29 @@ mod tests {
             query(&cwd, "definition", Some(Path::new("foo.unknown_xyz")), Some(1), Some(1), None).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_query_alone_never_starts_a_server_that_runs_project_code() {
+        let root = canonical_or_lexical(&make_temp_dir("untrusted"));
+        let spec = ServerSpec { id: "rust-analyzer".into(), cmd: "atom-no-such-server".into(), args: vec![] };
+        let why = |root: &Path| get_or_start_client(root, &spec, QUERY_START_WAIT).err().unwrap();
+        assert!(why(&root).contains("approved edit"));
+        assert!(may_start(&root, "gopls"));
+        trust(&root);
+        assert!(why(&root).contains("failed to spawn"));
+        assert!(!may_start(&root.join("other"), "rust-analyzer"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn servers_are_not_found_through_relative_path_entries() {
+        assert!(search_path_dirs(&"/bin:/usr/bin".into(), "sh").is_some());
+        // The test runs in the crate's folder, a few levels below the root.
+        let up = "../".repeat(32);
+        assert!(Path::new(&format!("{up}bin/sh")).exists());
+        assert_eq!(search_path_dirs(&format!("{up}bin").into(), "sh"), None);
     }
 
     #[test]

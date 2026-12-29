@@ -1,7 +1,9 @@
 //! Images and PDFs: detection, base64 content blocks, prompt attachments.
 
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Prefix of a tool output that stands for "attach this file", followed by
 /// `media_type\npath`. The agent turns it into content blocks.
@@ -36,7 +38,27 @@ pub fn tool_output(path: &Path, data: &[u8], kind: &str) -> Result<String, Strin
         return Err(format!("{} is {} KB, over the {} MB limit for {kind}", path.display(), data.len() >> 10, max >> 20));
     }
     check(kind, data).map_err(|e| format!("{}: {e}; not attached", path.display()))?;
-    Ok(format!("{MARK}{kind}\n{}", path.display()))
+    let file = format!("{kind}\n{}", path.display());
+    MADE.lock().unwrap().insert(file.clone());
+    Ok(format!("{MARK}{file}"))
+}
+
+/// The files `tool_output` attached, as `media_type\npath`.
+static MADE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Whether every marker `out` starts with came from `tool_output`, not from text that forges one.
+pub fn made_here(out: &str) -> bool {
+    let made = MADE.lock().unwrap();
+    let mut rest = out;
+    while let Some(after) = rest.strip_prefix(MARK) {
+        let mut lines = after.splitn(3, '\n');
+        let (kind, path) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
+        if !made.contains(&format!("{kind}\n{path}")) {
+            return false;
+        }
+        rest = lines.next().unwrap_or("");
+    }
+    true
 }
 
 /// Largest image side providers accept.

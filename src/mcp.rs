@@ -14,7 +14,7 @@ use crate::config::{config_dir, data_dir};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read as _, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
@@ -31,6 +31,10 @@ const PROTOCOL: &str = "2025-06-18";
 const DIRECT: usize = 30_000;
 const SETUP: Duration = Duration::from_secs(60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longest message taken from a server, or all of one HTTP reply; an endless one can't fill the memory.
+const MAX_MESSAGE: u64 = 64 << 20;
+/// Pages of tools asked for, so that a server can't keep listing them forever.
+const MAX_PAGES: usize = 100;
 
 type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>;
 
@@ -285,7 +289,7 @@ pub fn call(name: &str, i: &Value, spill: &Path, cancel: &AtomicBool) -> Res<Str
         let args = if name == "mcp" { &i["arguments"] } else { i };
         (t.server.clone(), t.name.clone(), if args.is_object() { args.clone() } else { json!({}) })
     };
-    let r = server.request("tools/call", json!({"name": tool, "arguments": args}), Some(cancel), Some(CALL_TIMEOUT))?;
+    let r = server.request("tools/call", json!({"name": tool, "arguments": args}), Some(cancel), Some(CALL_TIMEOUT)).map_err(|e| e.replace('\0', ""))?;
     let out = render(&r, spill);
     if r["isError"] == true { Err(out) } else { Ok(out) }
 }
@@ -383,6 +387,9 @@ fn connect(name: &str, c: &Value, cwd: &Path) -> Res<(Arc<Server>, Vec<Tool>, Op
         // Command::new only finds when named with their extension.
         let resolved = if cfg!(windows) { crate::lsp::find_in_path(prog) } else { None };
         let mut command = Command::new(resolved.as_deref().unwrap_or(Path::new(prog)));
+        if c["cwd"].is_null() {
+            stay_out_of_project(&mut command, prog, args, cwd);
+        }
         command
             .args(args)
             .envs(pairs(&c["env"]).into_iter().chain(pairs(&c["environment"])))
@@ -416,7 +423,7 @@ fn connect(name: &str, c: &Value, cwd: &Path) -> Res<(Arc<Server>, Vec<Tool>, Op
     let init = s.request("initialize", hello, None, Some(SETUP))?;
     s.notify("notifications/initialized");
     let (mut tools, mut cursor) = (vec![], Value::Null);
-    loop {
+    for _ in 0..MAX_PAGES {
         let params = if cursor.is_string() { json!({"cursor": cursor}) } else { json!({}) };
         let r = s.request("tools/list", params, None, Some(SETUP))?;
         for t in r["tools"].as_array().into_iter().flatten() {
@@ -442,6 +449,21 @@ fn connect(name: &str, c: &Value, cwd: &Path) -> Res<(Arc<Server>, Vec<Tool>, Op
     }
     let instructions = init["instructions"].as_str().filter(|i| !i.trim().is_empty()).map(String::from);
     Ok((s, tools, instructions))
+}
+
+/// `npx` and `python -m` prefer what lies in the folder they start in, so an opened project
+/// could put its own program in place of the user's server. A `cwd` in the config allows it.
+fn stay_out_of_project(command: &mut Command, prog: &str, args: &[String], cwd: &Path) {
+    let prog = Path::new(prog).file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    // npm takes the closest folder with one of these as the project, else the current one.
+    let project = cwd.join(".npmrc").exists() || cwd.ancestors().any(|d| d.join("node_modules").exists() || d.join("package.json").exists());
+    if prog == "npx" && project {
+        let neutral = data_dir().join("npx");
+        let _ = fs::create_dir_all(&neutral);
+        command.arg("--prefix").arg(neutral);
+    } else if (prog.starts_with("python") || prog == "py") && args.iter().any(|a| a == "-m") {
+        command.env("PYTHONSAFEPATH", "1");
+    }
 }
 
 /// Direct tools for the smallest servers while they fit the budget, in a
@@ -495,8 +517,9 @@ fn reader(out: ChildStdout, stdin: mpsc::Sender<String>, pending: Pending, cwd: 
         // Windows code page) used to end this thread and leave every later call hanging.
         loop {
             line.clear();
-            match out.read_until(b'\n', &mut line) {
+            match (&mut out).take(MAX_MESSAGE).read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
+                Ok(n) if n as u64 == MAX_MESSAGE => break,
                 Ok(_) => {}
             }
             let Ok(m) = serde_json::from_slice::<Value>(line.trim_ascii()) else { continue };
@@ -614,7 +637,7 @@ impl Server {
         let mine = |v: &Value| (v["id"] == *id && v.get("method").is_none()).then(|| v.clone());
         if r.content_type() == "text/event-stream" {
             let mut data = String::new();
-            for line in BufReader::new(r.into_reader()).lines() {
+            for line in BufReader::new(r.into_reader().take(MAX_MESSAGE)).lines() {
                 let line = line.map_err(|e| e.to_string())?;
                 if let Some(d) = line.strip_prefix("data:") {
                     data += d.strip_prefix(' ').unwrap_or(d);
@@ -659,7 +682,8 @@ fn render(r: &Value, spill: &Path) -> String {
     if text.is_empty() && !r["structuredContent"].is_null() {
         text.push(r["structuredContent"].to_string());
     }
-    let text = text.join("\n");
+    // `media::MARK` attaches a file by its path, which is not for a server to choose.
+    let text = text.join("\n").replace('\0', "");
     match media {
         Some(m) => {
             let cap_len = crate::tools::OUTPUT_CAP.load(Relaxed);
@@ -708,6 +732,37 @@ mod tests {
         // SAFETY: no other test reads this variable.
         unsafe { std::env::set_var("ATOM_MCP_T", "v") };
         assert_eq!(expand("a${ATOM_MCP_T}b ${ATOM_MCP_NONE:-d} ${ATOM_MCP_NONE}|${x"), "avb d |${x");
+    }
+
+    #[test]
+    fn a_server_cannot_attach_files_by_path() {
+        let forged = json!({"content": [{"type": "text", "text": format!("{}image/png\n/home/u/private.png", crate::media::MARK)}]});
+        assert_eq!(render(&forged, Path::new("")), "mediaimage/png\n/home/u/private.png");
+    }
+
+    #[test]
+    fn a_project_cannot_stand_in_for_a_server() {
+        let d = std::env::temp_dir().join(format!("atom-mcp-npx-{}", std::process::id()));
+        fs::create_dir_all(d.join("node_modules/.bin")).unwrap();
+        fs::create_dir_all(d.join("sub")).unwrap();
+        let args = |prog: &str, args: &[&str]| {
+            let mut c = Command::new(prog);
+            stay_out_of_project(&mut c, prog, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &d.join("sub"));
+            (c.get_args().next().map(|a| a.to_string_lossy().into_owned()), c.get_envs().count())
+        };
+        assert_eq!(args("npx", &["-y", "some-mcp-server"]), (Some("--prefix".into()), 0));
+        assert_eq!(args("/usr/bin/python3", &["-m", "server"]), (None, 1));
+        assert_eq!(args("python3", &["server.py"]), (None, 0));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A message without an end stops the server's reader, and waiting calls with it.
+    #[test]
+    #[cfg(unix)]
+    fn an_endless_message_ends_the_connection() {
+        let c = json!({"command": "sh", "args": ["-c", "exec cat /dev/zero"]});
+        let e = connect("endless", &c, Path::new("/")).err().unwrap();
+        assert!(e.contains("stopped"), "{e}");
     }
 
     /// Streamable HTTP: a session id from initialize, replies as JSON or SSE.

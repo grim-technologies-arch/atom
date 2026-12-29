@@ -553,12 +553,34 @@ fn cells(row: &str) -> Option<Vec<Glyph>> {
     Some(out)
 }
 
+/// `row` without what could do more than colour or link its text. Everything drawn that isn't
+/// plain cells passes here, so an escape in a file name or a draft never reaches the terminal.
+fn harmless(row: &str) -> String {
+    let mut out = String::with_capacity(row.len());
+    let mut i = 0;
+    while let Some(c) = row[i..].chars().next() {
+        if c != '\x1b' {
+            out.extend(Some(c).filter(|c| !c.is_control()));
+            i += c.len_utf8();
+            continue;
+        }
+        let seq = &row[i..i + ansi_seq_len(row.as_bytes(), i)];
+        i += seq.len();
+        let colour = seq.strip_prefix("\x1b[").and_then(|s| s.strip_suffix('m'));
+        let link = seq.strip_prefix("\x1b]8;").and_then(|s| s.strip_suffix("\x1b\\").or_else(|| s.strip_suffix('\x07')));
+        if colour.is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit() || b == b';')) || link.is_some_and(|l| !l.contains(char::is_control)) {
+            out.push_str(seq);
+        }
+    }
+    out
+}
+
 /// Writes what differs between two versions of a screen row.
 pub(super) fn paint_row(o: &mut Vec<u8>, y: u16, old: Option<&str>, new: &str, w: usize) {
     let known = old.and_then(cells);
     let (Some(old), Some(mut now)) = (known, cells(new)) else {
         let _ = queue!(o, cursor::MoveTo(0, y));
-        o.extend_from_slice(new.as_bytes());
+        o.extend_from_slice(harmless(new).as_bytes());
         o.extend_from_slice(RST.as_bytes());
         // A full-width row leaves the cursor on its last cell; clearing would erase it.
         if vis(new) < w {
@@ -654,6 +676,21 @@ mod tests {
         let mut o = vec![];
         paint_row(&mut o, 0, Some("日本"), "日本語", 60);
         assert!(String::from_utf8(o).unwrap().contains("日本語"));
+    }
+
+    #[test]
+    fn only_colours_and_links_reach_the_terminal() {
+        let painted = |row: &str| {
+            let mut o = vec![];
+            paint_row(&mut o, 0, None, row, 200);
+            String::from_utf8(o).unwrap()
+        };
+        let bare = painted("ab");
+        for evil in ["\x1b]52;c;ZXZpbA==\x07", "\x1b]0;title\x07", "\x1b[2J", "\x1b[5;5H", "\u{9b}", "\u{9d}", "\x07", "\x08", "\x1bc", "\x1b]8;;x\x1b[2J\x07"] {
+            assert_eq!(painted(&format!("a{evil}b")), bare, "{evil:?}");
+        }
+        let link = format!("\x1b]8;;https://example.com\x1b\\{CYAN}日本\x1b]8;;\x1b\\");
+        assert!(painted(&link).contains(&link));
     }
 
     #[test]
