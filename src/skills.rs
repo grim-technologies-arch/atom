@@ -50,7 +50,7 @@ pub const SUGGESTED: [(&str, &str, &str, &str); 5] = [
 ];
 
 /// Where skills live, first match wins: the project's, then atom's, then Claude Code's.
-fn roots(cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn roots(cwd: &Path) -> Vec<PathBuf> {
     let mut r = vec![cwd.join(".atom/skills"), cwd.join(".claude/skills"), dir()];
     r.push(config::home().join(".claude/skills"));
     r

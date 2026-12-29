@@ -1023,7 +1023,7 @@ impl Exec {
             return;
         }
         let non_early_tool = matches!(name, "settings" | "ask" | "todo" | "make_tool" | "files" | "task" | "agent" | "swarm" | "job" | "memory");
-        let read_only = !non_early_tool && !tools::needs_ok(name, &b["input"]);
+        let read_only = !non_early_tool && !tools::must_ask(name, &b["input"], &self.ctx);
         let blocked_by_deferred = self.deferred_barrier || self.deferred.iter().any(|d| clash(&u, d));
         let clear = !self.busy(&u) && !blocked_by_deferred && self.pending < MAX_PARALLEL;
         if read_only && clear && b["input"].get("_invalid_json").is_none() {
@@ -3636,14 +3636,8 @@ impl Agent {
         );
         critic.lock_tools = true;
         if let Some(arr) = critic.tools.as_array_mut() {
-            // Inspection only. `python` is plain Python outside code mode (so it
-            // would have to prompt, which a critic can't do), hence the toggle.
-            let py = tools::code_mode();
-            arr.retain(|t| match t["name"].as_str() {
-                Some("read" | "grep" | "glob" | "map" | "symbol") => true,
-                Some("python") => py,
-                _ => false,
-            });
+            // Inspection only, and nothing that would have to ask: a critic can't.
+            arr.retain(|t| matches!(t["name"].as_str(), Some("read" | "grep" | "glob" | "map" | "symbol")));
         }
         emit(Ev::Status("running adversarial diff review…".into()));
         critic.turn(prompt, &mut |e| match e {
@@ -4560,11 +4554,12 @@ impl Agent {
                 if halt || self.cancel.load(Relaxed) {
                     break;
                 }
-                if tools::needs_ok(name, &c["input"]) && !self.auto.load(Relaxed) && self.sub {
+                let asks = !self.auto.load(Relaxed) && tools::must_ask(name, &c["input"], &self.tctx);
+                if asks && self.sub {
                     denied.push(id.to_string());
                     continue;
                 }
-                if tools::needs_ok(name, &c["input"]) && !self.auto.load(Relaxed) {
+                if asks {
                     ex.note(c, CallState::Approval, emit);
                     let (tx, rx) = mpsc::channel();
                     let req = AskReq {
@@ -6970,7 +6965,7 @@ const ROUTING_TOOLS: &str = "# Tool Routing (strict — NEVER use bash for these
 /// model is working, and models drift toward bash and wrapper scripts.
 const CARD: &str = "[atom: tool rules";
 const CARD_TOOLS: &str = "[atom: tool rules (standing; no reply needed). Learn unfamiliar code with `map`, read files with `read` (not cat/head/sed -n), search with `grep` (not grep/rg in bash), find files with `glob` (not find/ls), change files with `edit`/`write`/`patch` (not sed -i, echo > or heredocs), move, copy or delete with `files`, navigate code with `symbol`, do root work with `elevate`. `bash` is only for builds, tests, linters, git, package managers and running programs. Call tools directly, independent ones together in one response; `python` is for data work, not for wrapping tool calls.]";
-const CARD_CODE: &str = "[atom: tool rules (standing; no reply needed). Every tool is `atom.*` inside `python`: atom.map (unfamiliar code first), atom.read, atom.grep, atom.glob, atom.symbol, atom.edit/write/patch, atom.files. `atom.bash` is only for builds, tests, linters, git, package managers and running programs, never cat/grep/find/sed -i/redirects. Put independent calls in one atom.parallel and print only what you need.]";
+const CARD_CODE: &str = "[atom: tool rules (standing; no reply needed). Every tool is `atom.*` inside `python`; map, read, grep, glob and symbol are also direct tools, and those never ask the user while every python script does, so use them direct for a few look-ups: atom.map (unfamiliar code first), atom.read, atom.grep, atom.glob, atom.symbol, atom.edit/write/patch, atom.files. `atom.bash` is only for builds, tests, linters, git, package managers and running programs, never cat/grep/find/sed -i/redirects. Put independent calls in one atom.parallel and print only what you need.]";
 
 const CARD_PLAIN: &str = "[atom: tool rules (standing; no reply needed). A greeting or small talk needs no tools, just a short reply. For a task, one step at a time: find with `grep` or `glob`, open with `read`, change with `edit` or `write`, run and check with `bash`. Copy old_string exactly from the file. If a call fails, change it before you try again. When the task is done, stop and answer in one or two sentences.]";
 
@@ -7034,7 +7029,7 @@ fn plain_system(tier: Tier, rest: &str) -> String {
 
 /// Tool routing when code mode is on: everything goes through `python`.
 const ROUTING_CODE: &str = "# Code mode (how you use the tools)
-- Every tool is a method on `atom` inside ONE `python` tool. `python` is the only doing tool you get; `todo`, `ask`, `task`, `agent`, `memory`, `make_tool` and `settings` stay direct because they drive the session itself.
+- Every tool is a method on `atom` inside ONE `python` tool. `python` is the only doing tool you get, and the user approves each script. `read`, `grep`, `glob`, `map` and `symbol` are also direct tools that run without asking inside the project: use them for a few look-ups, and python to chain many. `todo`, `ask`, `task`, `agent`, `memory`, `make_tool` and `settings` stay direct because they drive the session itself.
 - One script chains as many tool calls as the job needs, and only what you `print` comes back to you. That is the whole point: never print raw file bodies or search dumps - slice, filter and count in Python, then print the answer.
 - Unfamiliar code: `print(atom.map())`, or `atom.map(paths=[...])` / `atom.map(query=...)`, explains it in one call; read only the ranges you need after that.
 - Reaching for a tool: `atom.read(path=...)` / `atom.grep(...)` / `atom.glob(...)` / `atom.symbol(action=...)` (faster and 50x cheaper than grep+read) / `atom.bash(...)` / `atom.edit(...)` / `atom.write(...)` / `atom.patch(...)` / `atom.files(...)` / `atom.elevate(...)` / `atom.job(...)` / `atom.todo(...)` / `atom.memory(...)` / `atom.fetch(...)` / `atom.search(...)`. `atom.help(name)` has the exact arguments; `atom.tools()` lists everything, MCP and `my_*` tools included (`atom.call('mcp__srv__tool', **args)`).
@@ -10231,17 +10226,13 @@ mod tests {
             .filter_map(|t| t["function"]["name"].as_str().or_else(|| t["name"].as_str()).map(String::from))
             .collect();
         for name in &tool_names {
-            // The critic can look, never change: python there is a read-only script.
+            // The critic can look, never change.
             assert!(
-                matches!(name.as_str(), "read" | "grep" | "glob" | "symbol" | "map" | "python"),
+                matches!(name.as_str(), "read" | "grep" | "glob" | "symbol" | "map"),
                 "unexpected non-readonly tool in critic: {name}"
             );
-            if name != "python" {
-                assert!(!crate::tools::needs_ok(name, &json!({"path": "a"})), "{name} must never prompt");
-            }
+            assert!(!crate::tools::needs_ok(name, &json!({"path": "a"})), "{name} must never prompt");
         }
-        // Outside code mode python would have to prompt, so it is dropped instead.
-        assert_eq!(tool_names.iter().any(|n| n == "python"), crate::tools::code_mode());
         assert!(!tool_names.is_empty());
         let _ = fs::remove_dir_all(&repo);
     }

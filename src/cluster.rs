@@ -6,18 +6,21 @@
 //! shows a one-time pairing code; `atom pair <address> <code>` on the other
 //! machine pairs them. Pairing is an X25519 key exchange authenticated by the
 //! code: neither the code nor the resulting secret crosses the network, so
-//! recording the exchange doesn't reveal the secret. Every request after
-//! that is signed with the shared secret (HMAC-SHA256), valid for 60 seconds
-//! and never accepted twice. A paired machine has full access to the serving
-//! one (commands, files, its model): pair only machines you control. Traffic
-//! is signed, not encrypted; Tailscale encrypts it, a plain LAN doesn't.
+//! recording the exchange doesn't reveal the secret, and the code is too long to
+//! be guessed from what an attacker in the middle sees. Every request after that,
+//! and every answer, is encrypted and authenticated with keys made from the
+//! secret for that one request (ChaCha20-Poly1305), valid for 60 seconds and
+//! never accepted twice. Only the path, the device's name and the sizes stay
+//! readable. A paired machine has full access to the serving one (commands,
+//! files, its model) unless it runs `atom serve --read-only`: pair only machines
+//! you control.
 
 use crate::Res;
 use crate::agent::{Agent, Ev};
 use crate::config::{self, Config};
 use crate::tools::{self, Ctx};
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::{agreement, hmac};
+use ring::{aead, agreement, hmac};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -35,6 +38,19 @@ const MAX_HEADER_LINE: usize = 8 << 10;
 const MAX_HEADERS: usize = 64;
 const MAX_PAIR_BODY: usize = 64 << 10;
 const MAX_REQ_BODY: usize = 16 << 20;
+const MAX_ANSWER: u64 = 16 << 20;
+/// Characters in a pairing code: 16 of 31 is about 79 bits.
+const CODE_LEN: usize = 16;
+
+/// Refusals sent before the peer is known, so in the clear. A client shows no
+/// other unencrypted text: anyone on the network could have written it.
+const REFUSALS: [&str; 6] = [UNSIGNED, UNKNOWN, STALE, REPLAYED, FORGED, TOO_OLD];
+const UNSIGNED: &str = "unauthenticated request";
+const UNKNOWN: &str = "unknown peer; pair first";
+const STALE: &str = "request too old (or the clocks differ by more than a minute)";
+const REPLAYED: &str = "replayed request";
+const FORGED: &str = "wrong key; pair again";
+const TOO_OLD: &str = "this computer only takes encrypted requests: update atom (or the Atom app) on the other device";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -65,6 +81,40 @@ fn check(key: &[u8], parts: &[&[u8]], tag: &str) -> bool {
         data.push(b'\n');
     }
     hmac::verify(&k, &data, &tag).is_ok()
+}
+
+/// The key of one request or answer: `id` holds the peer, path, time and nonce.
+fn message_key(secret: &[u8], label: &[u8], id: &[&[u8]; 4]) -> Res<aead::LessSafeKey> {
+    let key = mac(secret, &[label, id[0], id[1], id[2], id[3]]);
+    aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &key).map(aead::LessSafeKey::new).map_err(|_| "bad key".into())
+}
+
+/// A random nonce, then the encrypted data and its tag. `aad` is checked, not sent.
+fn seal(secret: &[u8], label: &[u8], id: &[&[u8]; 4], aad: &str, data: &[u8]) -> Res<Vec<u8>> {
+    let nonce: [u8; aead::NONCE_LEN] = random()?;
+    let mut body = data.to_vec();
+    let key = message_key(secret, label, id)?;
+    key.seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(aad), &mut body).map_err(|_| "encryption failed")?;
+    Ok([&nonce[..], &body].concat())
+}
+
+/// None: not from someone who has the secret, or not meant for this place.
+fn open(secret: &[u8], label: &[u8], id: &[&[u8]; 4], aad: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+    let (nonce, body) = sealed.split_at_checked(aead::NONCE_LEN)?;
+    let mut body = body.to_vec();
+    let key = message_key(secret, label, id).ok()?;
+    let n = key.open_in_place(aead::Nonce::try_assume_unique_for_key(nonce).ok()?, aead::Aad::from(aad), &mut body).ok()?.len();
+    body.truncate(n);
+    Some(body)
+}
+
+const REQUEST: &[u8] = b"atom request";
+const ANSWER: &[u8] = b"atom answer";
+
+fn random<const N: usize>() -> Res<[u8; N]> {
+    let mut b = [0u8; N];
+    SystemRandom::new().fill(&mut b).map_err(|_| "no randomness")?;
+    Ok(b)
 }
 
 pub(crate) fn host_name() -> String {
@@ -119,6 +169,8 @@ struct Server {
     ctxs: Mutex<HashMap<String, Ctx>>,
     cfg: Option<Config>,
     cwd: std::path::PathBuf,
+    /// Peers may only look at the files in `cwd`.
+    read_only: bool,
 }
 
 /// The Tailscale address, when Tailscale is up.
@@ -134,8 +186,7 @@ fn tailscale_ip() -> Option<String> {
 pub fn serve_local(port: u16) -> Res<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("listen on 127.0.0.1:{port}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let mut secret = [0u8; 32];
-    SystemRandom::new().fill(&mut secret).map_err(|_| "no randomness")?;
+    let secret: [u8; 32] = random()?;
     LOCAL_PEERS.lock().unwrap().push(("local-app".into(), secret.to_vec()));
     let srv = Arc::new(Server {
         code: Mutex::new(None),
@@ -144,6 +195,7 @@ pub fn serve_local(port: u16) -> Res<()> {
         ctxs: Mutex::default(),
         cfg: config::load(),
         cwd: std::env::current_dir().map_err(|e| e.to_string())?,
+        read_only: false,
     });
     println!("{}", json!({"url": format!("http://{addr}"), "peer": "local-app", "secret": hex(&secret), "name": host_name(), "version": env!("CARGO_PKG_VERSION")}));
     let _ = std::io::stdout().flush();
@@ -157,7 +209,7 @@ pub fn serve_local(port: u16) -> Res<()> {
     Ok(())
 }
 
-pub fn serve(addr: Option<String>) -> Res<()> {
+pub fn serve(addr: Option<String>, read_only: bool) -> Res<()> {
     let addr = match addr {
         Some(a) if a.contains(':') => a,
         Some(a) => format!("{a}:{PORT}"),
@@ -171,15 +223,22 @@ pub fn serve(addr: Option<String>) -> Res<()> {
         ctxs: Mutex::default(),
         cfg: config::load(),
         cwd: std::env::current_dir().map_err(|e| e.to_string())?,
+        read_only,
     });
-    let code = new_code();
+    let code = new_code()?;
     *srv.code.lock().unwrap() = Some((code.clone(), Instant::now(), 0));
+    let shown = code.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c)).collect::<Vec<_>>().join("-");
     println!("atom serving {} on {addr} ({})", host_name(), std::env::consts::OS);
-    println!("pair another machine within 5 minutes:  atom pair {addr} {code}");
-    println!("or, in the Atom app: Add computer → address {addr}, code {code}");
-    println!("paired machines get full access here (commands, files, the model). ctrl+c stops.");
-    if !addr.starts_with("100.") {
-        println!("note: off Tailscale, traffic is signed but not encrypted");
+    println!("pair another machine within 5 minutes:  atom pair {addr} {shown}");
+    if read_only {
+        println!("paired machines can only read files in {}. ctrl+c stops.", srv.cwd.display());
+    } else {
+        println!("or, in the Atom app: Add computer → address {addr}, code {shown}");
+        println!("paired machines get full access here (commands, files, the model). ctrl+c stops.");
+    }
+    let allowed: Vec<String> = peers().into_iter().filter(|(_, p)| p["secret"].is_string()).map(|(n, _)| n).collect();
+    if !allowed.is_empty() {
+        println!("already paired: {} (atom unpair NAME removes one)", allowed.join(", "));
     }
     accept(listener, srv);
     Ok(())
@@ -194,13 +253,20 @@ fn accept(listener: TcpListener, srv: Arc<Server>) {
     }
 }
 
-/// 8 characters from an alphabet without look-alikes: about 40 bits, valid
-/// for 5 minutes and 5 tries.
-fn new_code() -> String {
+/// Characters from an alphabet without look-alikes, valid for 5 minutes and 5
+/// tries. Long, because the proofs exchanged while pairing let someone who
+/// intercepts them test guesses on their own machine, where no limit holds.
+fn new_code() -> Res<String> {
     const A: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
-    let mut b = [0u8; 8];
-    let _ = SystemRandom::new().fill(&mut b);
-    b.iter().map(|x| A[*x as usize % A.len()] as char).collect()
+    let mut code = String::new();
+    while code.len() < CODE_LEN {
+        let [b] = random::<1>()?;
+        // Bytes past the last whole run of the alphabet would favour its start.
+        if (b as usize) < 256 / A.len() * A.len() {
+            code.push(A[b as usize % A.len()] as char);
+        }
+    }
+    Ok(code)
 }
 
 fn json_of(r: crate::http::Response) -> Value {
@@ -212,10 +278,9 @@ fn reply(s: &mut TcpStream, code: u16, v: &Value) -> Res<()> {
     write!(s, "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).map_err(|e| e.to_string())
 }
 
-fn new_nonce() -> String {
-    let mut b = [0u8; 16];
-    let _ = SystemRandom::new().fill(&mut b);
-    hex(&b)
+fn reply_bytes(s: &mut TcpStream, code: u16, body: &[u8]) -> Res<()> {
+    let head = format!("HTTP/1.1 {code} X\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+    s.write_all(&[head.as_bytes(), body].concat()).map_err(|e| e.to_string())
 }
 
 fn sanitize_peer(peer: &str) -> String {
@@ -304,96 +369,114 @@ fn handle(srv: &Server, s: TcpStream) -> Res<()> {
         return reply(&mut w, 413, &json!({"error": "payload too large"}));
     }
     let body = read_body(&mut r, len)?;
-    let peer = match verify_body(srv, &auth, &path, &body) {
-        Ok(p) => p,
+    let body = match verify_body(srv, &auth, &path, &body) {
+        Ok(b) => b,
         Err(e) => return reply(&mut w, 401, &json!({"error": e})),
     };
     let i: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let (code, v) = answer(srv, &auth.peer, &path, &i);
+    // The status is part of what is authenticated, so it can't be changed on the way.
+    let sealed = seal(&auth.secret, ANSWER, &auth.id(&path), &code.to_string(), v.to_string().as_bytes())?;
+    reply_bytes(&mut w, code, &sealed)
+}
+
+/// What an authenticated request gets.
+fn answer(srv: &Server, peer: &str, path: &str, i: &Value) -> (u16, Value) {
+    if srv.read_only && (path == "/ask" || path.starts_with("/app/")) {
+        return (400, json!({"error": "this computer only shares its files (atom serve --read-only)"}));
+    }
     if path.starts_with("/app/") {
-        let _ = peer;
-        return match crate::app::route(&path, &i, &srv.cwd) {
-            Ok(v) => reply(&mut w, 200, &v),
-            Err(e) => reply(&mut w, 400, &json!({"error": e})),
+        return match crate::app::route(path, i, &srv.cwd) {
+            Ok(v) => (200, v),
+            Err(e) => (400, json!({"error": e})),
         };
     }
-    let out = match path.as_str() {
+    let out = match path {
         "/info" => json!({"name": host_name(), "os": std::env::consts::OS, "cwd": srv.cwd, "shell": tools::shell().2, "model": srv.cfg.as_ref().map(|c| c.model.clone())}),
         "/run" if i["tool"] == "peer" => json!({"ok": false, "out": "peer calls don't chain through another machine"}),
         "/run" => {
             let ctx = {
                 let mut g = srv.ctxs.lock().unwrap();
-                g.entry(peer.clone())
+                g.entry(peer.to_string())
                     .or_insert_with(|| {
                         let mut c = Ctx::new(srv.cwd.clone());
-                        c.spill = config::scratch_root().join(format!("peer-{}", sanitize_peer(&peer)));
+                        c.spill = config::scratch_root().join(format!("peer-{}", sanitize_peer(peer)));
                         c
                     })
                     .clone()
             };
+            let tool = i["tool"].as_str().unwrap_or("");
+            if srv.read_only && !tools::stays_in_folder(tool, &i["input"], &ctx) {
+                return (200, json!({"ok": false, "out": "not allowed: this computer only shares reading the files in its folder (atom serve --read-only)"}));
+            }
             let (ok, out) = tools::run(i["tool"].as_str().unwrap_or(""), &i["input"], &ctx, &AtomicBool::new(false), &|_| {});
             json!({"ok": ok, "out": out})
         }
-        "/ask" => match ask_here(srv, &peer, i["text"].as_str().unwrap_or("")) {
+        "/ask" => match ask_here(srv, peer, i["text"].as_str().unwrap_or("")) {
             Ok(t) => json!({"ok": true, "out": t}),
             Err(e) => json!({"ok": false, "out": e}),
         },
-        _ => return reply(&mut w, 404, &json!({"error": "unknown path"})),
+        _ => return (404, json!({"error": "unknown path"})),
     };
-    reply(&mut w, 200, &out)
+    (200, out)
 }
 
 struct PendingAuth {
     peer: String,
     secret: Vec<u8>,
     time: String,
-    nonce: Option<String>,
-    sig: String,
+    nonce: String,
     now: u64,
+}
+
+impl PendingAuth {
+    fn id<'a>(&'a self, path: &'a str) -> [&'a [u8]; 4] {
+        [self.peer.as_bytes(), path.as_bytes(), self.time.as_bytes(), self.nonce.as_bytes()]
+    }
+
+    fn seen_key(&self) -> String {
+        format!("{} {}", self.nonce, self.peer)
+    }
 }
 
 /// Stage 1 auth: validate headers, peer identity, timestamp freshness, and replay cache
 /// before reading or allocating the request body.
 fn verify_headers(srv: &Server, h: &HashMap<String, String>) -> Result<PendingAuth, String> {
-    let (Some(peer), Some(time), Some(sig)) = (h.get("x-atom-peer"), h.get("x-atom-time"), h.get("x-atom-sig")) else {
-        return Err("unsigned request".into());
+    if h.contains_key("x-atom-sig") {
+        return Err(TOO_OLD.into());
+    }
+    let (Some(peer), Some(time), Some(nonce)) = (h.get("x-atom-peer"), h.get("x-atom-time"), h.get("x-atom-nonce")) else {
+        return Err(UNSIGNED.into());
     };
+    if nonce.len() != 32 {
+        return Err(UNSIGNED.into());
+    }
     let local = LOCAL_PEERS.lock().unwrap().iter().find(|(n, _)| n == peer).map(|(_, s)| s.clone());
     let secret = local
         .or_else(|| peers().into_iter().find(|(n, _)| n == peer).and_then(|(_, p)| p["secret"].as_str().and_then(unhex)))
-        .ok_or("unknown peer; pair first")?;
-    let t: u64 = time.parse().map_err(|_| "bad time")?;
+        .ok_or(UNKNOWN)?;
+    let t: u64 = time.parse().map_err(|_| UNSIGNED)?;
     let now = config::now_ms();
     if now.abs_diff(t) > SKEW_MS {
-        return Err("request too old (or the clocks differ by more than a minute)".into());
+        return Err(STALE.into());
     }
-    if srv.seen.lock().unwrap().contains_key(sig) {
-        return Err("replayed request".into());
+    let auth = PendingAuth { peer: peer.clone(), secret, time: time.clone(), nonce: nonce.clone(), now };
+    if srv.seen.lock().unwrap().contains_key(&auth.seen_key()) {
+        return Err(REPLAYED.into());
     }
-    Ok(PendingAuth {
-        peer: peer.clone(),
-        secret,
-        time: time.clone(),
-        nonce: h.get("x-atom-nonce").cloned(),
-        sig: sig.clone(),
-        now,
-    })
+    Ok(auth)
 }
 
-/// Stage 2 auth: check HMAC over headers + body (including optional nonce) and record replay tag.
-fn verify_body(srv: &Server, a: &PendingAuth, path: &str, body: &[u8]) -> Result<String, String> {
-    let ok = match &a.nonce {
-        Some(nonce) => check(&a.secret, &[a.peer.as_bytes(), path.as_bytes(), a.time.as_bytes(), nonce.as_bytes(), body], &a.sig),
-        None => check(&a.secret, &[a.peer.as_bytes(), path.as_bytes(), a.time.as_bytes(), body], &a.sig),
-    };
-    if !ok {
-        return Err("bad signature".into());
-    }
+/// Stage 2 auth: decrypt the body, which also proves who sent it, for which path and
+/// when, and record the request so it can't be sent again.
+fn verify_body(srv: &Server, a: &PendingAuth, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    let body = open(&a.secret, REQUEST, &a.id(path), "", body).ok_or(FORGED)?;
     let mut seen = srv.seen.lock().unwrap();
-    seen.retain(|_, at| a.now.abs_diff(*at) < 2 * SKEW_MS);
-    if seen.insert(a.sig.clone(), a.now).is_some() {
-        return Err("replayed request".into());
+    seen.retain(|_, at| a.now.abs_diff(*at) <= 2 * SKEW_MS);
+    if seen.insert(a.seen_key(), a.now).is_some() {
+        return Err(REPLAYED.into());
     }
-    Ok(a.peer.clone())
+    Ok(body)
 }
 
 /// One conversation per peer, so the models can go back and forth.
@@ -433,13 +516,26 @@ fn keypair() -> Res<(agreement::EphemeralPrivateKey, Vec<u8>)> {
 }
 
 fn derive(k: agreement::EphemeralPrivateKey, theirs: &[u8], code: &str, client: &[u8], server: &[u8]) -> Res<Vec<u8>> {
-    agreement::agree_ephemeral(k, &agreement::UnparsedPublicKey::new(&agreement::X25519, theirs), |shared| mac(code.as_bytes(), &[b"atom pair", shared, client, server]))
+    agreement::agree_ephemeral(k, &agreement::UnparsedPublicKey::new(&agreement::X25519, theirs), |shared| mac(code.as_bytes(), &[b"atom pair 2", shared, client, server]))
         .map_err(|_| "key exchange failed".into())
+}
+
+/// Codes are lowercase; phones like to capitalise and space them.
+fn plain_code(code: &str) -> Res<String> {
+    let code = code.trim().to_lowercase().replace([' ', '-'], "");
+    match code.len() {
+        CODE_LEN => Ok(code),
+        8 => Err("that code comes from an older atom: update atom on the other machine and run atom serve again".into()),
+        _ => Err(format!("a pairing code has {CODE_LEN} characters; copy the one atom serve shows")),
+    }
 }
 
 /// The serving side: check the code proof, answer with ours, keep the secret.
 fn pair_accept(srv: &Server, body: &[u8]) -> Res<Value> {
     let i: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    if i["v"] != 2 {
+        return Err("the other device runs an older atom: update it, then pair again".into());
+    }
     let mut g = srv.code.lock().unwrap();
     let Some((code, at, tries)) = g.as_mut() else { return Err("no pairing code is active; restart atom serve for a new one".into()) };
     if at.elapsed() > CODE_TTL || *tries >= 5 {
@@ -447,7 +543,10 @@ fn pair_accept(srv: &Server, body: &[u8]) -> Res<Value> {
         return Err("the pairing code expired; restart atom serve for a new one".into());
     }
     let (name, theirs) = (i["name"].as_str().unwrap_or(""), unhex(i["key"].as_str().unwrap_or("")).ok_or("bad key")?);
-    if !check(code.as_bytes(), &[b"client", name.as_bytes(), &theirs], i["proof"].as_str().unwrap_or("")) {
+    if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+        return Err("bad device name".into());
+    }
+    if !check(code.as_bytes(), &[b"client 2", name.as_bytes(), &theirs], i["proof"].as_str().unwrap_or("")) {
         *tries += 1;
         return Err("wrong pairing code".into());
     }
@@ -459,17 +558,16 @@ fn pair_accept(srv: &Server, body: &[u8]) -> Res<Value> {
     let me = host_name();
     save_peer(name, json!({"secret": hex(&secret)}))?;
     println!("paired with {name}");
-    Ok(json!({"name": me, "key": hex(&ours), "proof": hex(&mac(code.as_bytes(), &[b"server", me.as_bytes(), &ours]))}))
+    Ok(json!({"name": me, "key": hex(&ours), "proof": hex(&mac(code.as_bytes(), &[b"server 2", me.as_bytes(), &theirs, &ours]))}))
 }
 
 /// `atom pair <address> <code>`, on the machine that will use the other one.
 pub fn pair(addr: &str, code: &str) -> Res<()> {
-    // Codes are lowercase; phones like to capitalise and space them.
-    let code = &code.trim().to_lowercase().replace([' ', '-'], "");
+    let code = &plain_code(code)?;
     let url = if addr.starts_with("http") { addr.trim_end_matches('/').to_string() } else if addr.contains(':') { format!("http://{addr}") } else { format!("http://{addr}:{PORT}") };
     let (k, ours) = keypair()?;
     let me = host_name();
-    let body = json!({"name": me, "key": hex(&ours), "proof": hex(&mac(code.as_bytes(), &[b"client", me.as_bytes(), &ours]))});
+    let body = json!({"v": 2, "name": me, "key": hex(&ours), "proof": hex(&mac(code.as_bytes(), &[b"client 2", me.as_bytes(), &ours]))});
     let r = match crate::api::shared_http().post(&format!("{url}/pair")).send_string(&body.to_string()) {
         Ok(r) => r,
         Err(crate::http::Error::Status(_, r)) => return Err(Some(json_of(r)).and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| "pairing refused".into())),
@@ -478,12 +576,24 @@ pub fn pair(addr: &str, code: &str) -> Res<()> {
     let v: Value = json_of(r);
     let (name, theirs) = (v["name"].as_str().unwrap_or("peer").to_string(), unhex(v["key"].as_str().unwrap_or("")).ok_or("bad key")?);
     // The other side proves it knew the code too: no one in the middle.
-    if !check(code.as_bytes(), &[b"server", name.as_bytes(), &theirs], v["proof"].as_str().unwrap_or("")) {
+    if !check(code.as_bytes(), &[b"server 2", name.as_bytes(), &ours, &theirs], v["proof"].as_str().unwrap_or("")) {
         return Err("the other machine couldn't prove it has the code; not pairing".into());
     }
     let secret = derive(k, &theirs, code, &ours, &theirs)?;
     save_peer(&name, json!({"url": url, "secret": hex(&secret)}))?;
     println!("paired with {name} at {url}; agents here can now use it with the peer tool");
+    Ok(())
+}
+
+/// `atom unpair <name>`: works at once, also for an `atom serve` that is running.
+pub fn unpair(name: &str) -> Res<()> {
+    let mut v = config::read_config(&config_path())?;
+    if v["peers"].as_object_mut().and_then(|p| p.remove(name)).is_none() {
+        let names: Vec<String> = peers().into_iter().map(|(n, _)| n).collect();
+        return Err(format!("no paired machine {name}; paired: {}", if names.is_empty() { "none".into() } else { names.join(", ") }));
+    }
+    config::save_config(&config_path(), &v)?;
+    println!("removed {name}: it can't use this machine any more, nor this machine it");
     Ok(())
 }
 
@@ -523,19 +633,18 @@ pub fn call(i: &Value, cancel: &AtomicBool) -> Res<String> {
         "info" => ("/info", json!({})),
         a => return Err(format!("unknown action `{a}`")),
     };
-    let body = body.to_string();
-    let (me, time, nonce) = (host_name(), config::now_ms().to_string(), new_nonce());
-    let sig = hex(&mac(&secret, &[me.as_bytes(), path.as_bytes(), time.as_bytes(), nonce.as_bytes(), body.as_bytes()]));
+    let (me, time, nonce) = (host_name(), config::now_ms().to_string(), hex(&random::<16>()?));
+    let id = [me.as_bytes(), path.as_bytes(), time.as_bytes(), nonce.as_bytes()];
+    let body = seal(&secret, REQUEST, &id, "", body.to_string().as_bytes())?;
     let req = crate::api::shared_http()
         .post(&format!("{url}{path}"))
         .set("x-atom-peer", &me)
         .set("x-atom-time", &time)
-        .set("x-atom-nonce", &nonce)
-        .set("x-atom-sig", &sig);
+        .set("x-atom-nonce", &nonce);
     // In a thread, so an interrupt returns at once.
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let _ = tx.send(req.send_string(&body));
+        let _ = tx.send(req.send_bytes(&body));
     });
     let r = loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -546,8 +655,11 @@ pub fn call(i: &Value, cancel: &AtomicBool) -> Res<String> {
         }
     };
     let v: Value = match r {
-        Ok(r) => json_of(r),
-        Err(crate::http::Error::Status(c, r)) => return Err(format!("{name} refused ({c}): {}", Some(json_of(r)).and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_default())),
+        Ok(r) => read_answer(&secret, &id, 200, r).map_err(|e| format!("{name}: {e}"))?,
+        Err(crate::http::Error::Status(c, r)) => {
+            let e = read_answer(&secret, &id, c, r).map_or_else(|e| e, |v| v["error"].as_str().unwrap_or("").to_string());
+            return Err(format!("{name} refused ({c}): {e}"));
+        }
         Err(e) => return Err(format!("{name} unreachable ({url}): {e}")),
     };
     if path == "/info" {
@@ -557,36 +669,94 @@ pub fn call(i: &Value, cancel: &AtomicBool) -> Res<String> {
     if v["ok"] == true { Ok(out) } else { Err(out) }
 }
 
+/// The decrypted answer. An unencrypted one is an error, in words of our own.
+fn read_answer(secret: &[u8], id: &[&[u8]; 4], code: u16, r: crate::http::Response) -> Res<Value> {
+    let mut b = vec![];
+    r.into_reader().take(MAX_ANSWER).read_to_end(&mut b).map_err(|e| e.to_string())?;
+    if let Some(plain) = open(secret, ANSWER, id, &code.to_string(), &b) {
+        return serde_json::from_slice(&plain).map_err(|e| format!("bad answer: {e}"));
+    }
+    let v: Value = serde_json::from_slice(&b).unwrap_or_default();
+    Err(match v["error"].as_str().unwrap_or("") {
+        // What an atom without encryption says to a request it can't check.
+        "unsigned request" => "that machine runs an older atom without encryption: update it".into(),
+        e => REFUSALS.iter().find(|r| **r == e).map_or("the answer wasn't encrypted with our key, so it is ignored", |r| r).to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn post(url: &str, path: &str, peer: &str, secret: &[u8], body: &str, time: u64) -> Result<Value, (u16, String)> {
+    const CODE: &str = "rightcoderightco";
+
+    fn server(dir: &std::path::Path, read_only: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = Arc::new(Server {
+            code: Mutex::new(Some((CODE.into(), Instant::now(), 0))),
+            seen: Mutex::default(),
+            agents: Mutex::default(),
+            ctxs: Mutex::default(),
+            cfg: None,
+            cwd: dir.to_path_buf(),
+            read_only,
+        });
+        thread::spawn(move || accept(listener, srv));
+        addr
+    }
+
+    fn nonce(k: u64) -> String {
+        format!("{k:032x}")
+    }
+
+    /// Send already sealed bytes, and open the answer.
+    fn send(url: &str, path: &str, peer: &str, secret: &[u8], body: &[u8], time: u64, nonce: &str) -> Result<Value, (u16, String)> {
         let time = time.to_string();
-        let sig = hex(&mac(secret, &[peer.as_bytes(), path.as_bytes(), time.as_bytes(), body.as_bytes()]));
-        let r = crate::api::shared_http().post(&format!("{url}{path}")).set("x-atom-peer", peer).set("x-atom-time", &time).set("x-atom-sig", &sig).send_string(body);
+        let id = [peer.as_bytes(), path.as_bytes(), time.as_bytes(), nonce.as_bytes()];
+        let r = crate::api::shared_http().post(&format!("{url}{path}")).set("x-atom-peer", peer).set("x-atom-time", &time).set("x-atom-nonce", nonce).send_bytes(body);
         match r {
-            Ok(r) => Ok(json_of(r)),
-            Err(crate::http::Error::Status(c, r)) => Err((c, json_of(r)["error"].as_str().unwrap_or("").to_string())),
+            Ok(r) => read_answer(secret, &id, 200, r).map_err(|e| (200, e)),
+            Err(crate::http::Error::Status(c, r)) => Err((c, read_answer(secret, &id, c, r).map_or_else(|e| e, |v| v["error"].as_str().unwrap_or("").to_string()))),
             Err(e) => Err((0, e.to_string())),
         }
     }
 
-    fn post_with_nonce(url: &str, path: &str, peer: &str, secret: &[u8], body: &str, time: u64, nonce: &str) -> Result<Value, (u16, String)> {
-        let time = time.to_string();
-        let sig = hex(&mac(secret, &[peer.as_bytes(), path.as_bytes(), time.as_bytes(), nonce.as_bytes(), body.as_bytes()]));
-        let r = crate::api::shared_http()
-            .post(&format!("{url}{path}"))
-            .set("x-atom-peer", peer)
-            .set("x-atom-time", &time)
-            .set("x-atom-nonce", nonce)
-            .set("x-atom-sig", &sig)
-            .send_string(body);
-        match r {
-            Ok(r) => Ok(json_of(r)),
-            Err(crate::http::Error::Status(c, r)) => Err((c, json_of(r)["error"].as_str().unwrap_or("").to_string())),
-            Err(e) => Err((0, e.to_string())),
+    fn post(url: &str, path: &str, peer: &str, secret: &[u8], body: &str, time: u64, nonce: &str) -> Result<Value, (u16, String)> {
+        let at = time.to_string();
+        let sealed = seal(secret, REQUEST, &[peer.as_bytes(), path.as_bytes(), at.as_bytes(), nonce.as_bytes()], "", body.as_bytes()).unwrap();
+        send(url, path, peer, secret, &sealed, time, nonce)
+    }
+
+    #[test]
+    fn codes_are_long_and_typed_loosely() {
+        let code = new_code().unwrap();
+        assert!(code.len() == CODE_LEN && code != new_code().unwrap());
+        let typed = format!(" {}-{} ", code[..4].to_uppercase(), &code[4..]);
+        assert_eq!(plain_code(&typed).unwrap(), code);
+        assert!(plain_code("k7mq2xhp").unwrap_err().contains("older atom"));
+        assert!(plain_code("abc").unwrap_err().contains("16 characters"));
+    }
+
+    #[test]
+    fn sealed_messages_open_only_as_sent() {
+        let id: [&[u8]; 4] = [b"me", b"/run", b"1", b"n"];
+        let m = seal(b"secret", REQUEST, &id, "200", b"rm -rf build").unwrap();
+        assert!(!m.windows(6).any(|w| w == b"rm -rf"));
+        assert_eq!(open(b"secret", REQUEST, &id, "200", &m).unwrap(), b"rm -rf build");
+        assert_ne!(m, seal(b"secret", REQUEST, &id, "200", b"rm -rf build").unwrap());
+        for k in 0..4 {
+            let mut other = id;
+            other[k] = b"other";
+            assert!(open(b"secret", REQUEST, &other, "200", &m).is_none());
         }
+        assert!(open(b"guess", REQUEST, &id, "200", &m).is_none() && open(b"secret", ANSWER, &id, "200", &m).is_none() && open(b"secret", REQUEST, &id, "400", &m).is_none());
+        for at in 0..m.len() {
+            let mut bad = m.clone();
+            bad[at] ^= 1;
+            assert!(open(b"secret", REQUEST, &id, "200", &bad).is_none());
+        }
+        assert!(open(b"secret", REQUEST, &id, "200", &m[..5]).is_none() && open(b"secret", REQUEST, &id, "200", b"").is_none());
     }
 
     #[test]
@@ -596,24 +766,18 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("hello.txt"), "from afar\n").unwrap();
         *DIR.lock().unwrap() = Some(dir.clone());
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let srv = Arc::new(Server {
-            code: Mutex::new(Some(("rightcode".into(), Instant::now(), 0))),
-            seen: Mutex::default(),
-            agents: Mutex::default(),
-            ctxs: Mutex::default(),
-            cfg: None,
-            cwd: dir.clone(),
-        });
-        thread::spawn(move || accept(listener, srv));
+        let addr = server(&dir, false);
 
         // A wrong code is refused and nothing is stored.
-        assert_eq!(pair(&addr, "wrongcode").unwrap_err(), "wrong pairing code");
+        assert_eq!(pair(&addr, "wrongcodewrongco").unwrap_err(), "wrong pairing code");
         assert!(peers().is_empty());
-        pair(&addr, "rightcode").unwrap();
+        // So is a device from before encryption, without using up a try.
+        let old = crate::api::shared_http().post(&format!("http://{addr}/pair")).send_string(r#"{"name":"old","key":"00","proof":"00"}"#);
+        let Err(crate::http::Error::Status(403, r)) = old else { panic!("paired without encryption") };
+        assert!(json_of(r)["error"].as_str().unwrap().contains("older atom"));
+        pair(&addr, CODE).unwrap();
         // The code works once.
-        assert!(pair(&addr, "rightcode").unwrap_err().contains("no pairing code"));
+        assert!(pair(&addr, CODE).unwrap_err().contains("no pairing code"));
         // Both sides hold the same secret (here in one config, as both run in one process).
         let me = host_name();
         assert_eq!(reachable(), vec![me.clone()]);
@@ -632,23 +796,24 @@ mod tests {
         let url = format!("http://{addr}");
         let secret = unhex(peers()[0].1["secret"].as_str().unwrap()).unwrap();
         let now = config::now_ms();
-        assert!(post(&url, "/info", &me, &secret, "{}", now).is_ok());
-        assert_eq!(post(&url, "/info", &me, &secret, "{}", now).unwrap_err(), (401, "replayed request".into()));
-        assert_eq!(post(&url, "/info", &me, b"guess", "{}", now + 1).unwrap_err(), (401, "bad signature".into()));
-        assert!(post(&url, "/info", &me, &secret, "{}", now - 120_000).unwrap_err().1.contains("too old"));
-        assert_eq!(post(&url, "/info", "stranger", &secret, "{}", now + 2).unwrap_err().1, "unknown peer; pair first");
-        // Same-millisecond parallel requests with distinct nonces all succeed; reusing a nonce is still rejected.
-        let ts = now + 5;
-        let handles: Vec<_> = (0..6)
+        assert!(post(&url, "/info", &me, &secret, "{}", now, &nonce(1)).is_ok());
+        assert_eq!(post(&url, "/info", &me, &secret, "{}", now, &nonce(1)).unwrap_err(), (401, REPLAYED.into()));
+        assert_eq!(post(&url, "/info", &me, b"guess", "{}", now, &nonce(2)).unwrap_err(), (401, FORGED.into()));
+        assert_eq!(post(&url, "/info", &me, &secret, "{}", now - 120_000, &nonce(3)).unwrap_err().1, STALE);
+        assert_eq!(post(&url, "/info", "stranger", &secret, "{}", now, &nonce(4)).unwrap_err().1, UNKNOWN);
+        assert_eq!(post(&url, "/info", &me, &secret, "{}", now, "short").unwrap_err().1, UNSIGNED);
+        // An error after the request was accepted is encrypted too.
+        assert_eq!(post(&url, "/nowhere", &me, &secret, "{}", now, &nonce(5)).unwrap_err(), (404, "unknown path".into()));
+        // Same-millisecond parallel requests with distinct nonces all succeed.
+        let handles: Vec<_> = (10..16)
             .map(|k| {
                 let (u, m, s) = (url.clone(), me.clone(), secret.clone());
-                thread::spawn(move || post_with_nonce(&u, "/info", &m, &s, "{}", ts, &format!("nonce-{k}")))
+                thread::spawn(move || post(&u, "/info", &m, &s, "{}", now + 5, &nonce(k)))
             })
             .collect();
         for h in handles {
             assert!(h.join().unwrap().is_ok());
         }
-        assert_eq!(post_with_nonce(&url, "/info", &me, &secret, "{}", ts, "nonce-0").unwrap_err(), (401, "replayed request".into()));
         // Oversized unauthenticated request is rejected with 401 before allocating body.
         {
             let mut s = TcpStream::connect(&addr).unwrap();
@@ -658,11 +823,30 @@ mod tests {
             let _ = s.read_to_string(&mut resp);
             assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
         }
-        // A signature covers the body: changing it breaks the signature.
-        let time = (now + 3).to_string();
-        let sig = hex(&mac(&secret, &[me.as_bytes(), b"/run", time.as_bytes(), b"{}"]));
-        let r = crate::api::shared_http().post(&format!("{url}/run")).set("x-atom-peer", &me).set("x-atom-time", &time).set("x-atom-sig", &sig).send_string(r#"{"tool":"bash","input":{"command":"echo hi"}}"#);
-        assert!(matches!(r, Err(crate::http::Error::Status(401, _))));
+        // A request sealed for one path is no good for another, and plain or signed ones are refused.
+        let at = now.to_string();
+        let n = nonce(20);
+        let sealed = seal(&secret, REQUEST, &[me.as_bytes(), b"/info", at.as_bytes(), n.as_bytes()], "", b"{}").unwrap();
+        assert_eq!(send(&url, "/run", &me, &secret, &sealed, now, &n).unwrap_err(), (401, FORGED.into()));
+        assert_eq!(send(&url, "/run", &me, &secret, br#"{"tool":"read","input":{"path":"hello.txt"}}"#, now, &n).unwrap_err(), (401, FORGED.into()));
+        let r = crate::api::shared_http().post(&format!("{url}/info")).set("x-atom-peer", &me).set("x-atom-time", &at).set("x-atom-sig", "00").send_string("{}");
+        let Err(crate::http::Error::Status(401, r)) = r else { panic!("signed request accepted") };
+        assert_eq!(json_of(r)["error"], TOO_OLD);
+
+        // Read-only: the same peer may look at this folder and do nothing else.
+        let ro = format!("http://{}", server(&dir, true));
+        let run = |k: u64, tool: &str, input: Value| post(&ro, "/run", &me, &secret, &json!({"tool": tool, "input": input}).to_string(), now, &nonce(k)).unwrap();
+        assert!(run(30, "read", json!({"path": "hello.txt"}))["out"].as_str().unwrap().contains("from afar"));
+        for (k, tool, input) in [(31, "bash", json!({"command": "echo hi"})), (32, "read", json!({"path": "../x"})), (37, "read", json!({"path": config::scratch_root()})), (38, "read", json!({"path": ".env"})), (33, "write", json!({"path": "a", "content": "b"})), (34, "python", json!({"code": "1"}))] {
+            assert!(run(k, tool, input)["out"].as_str().unwrap().contains("not allowed"), "{tool}");
+        }
+        assert!(post(&ro, "/ask", &me, &secret, r#"{"text":"hi"}"#, now, &nonce(35)).unwrap_err().1.contains("only shares its files"));
+        assert!(post(&ro, "/app/info", &me, &secret, "{}", now, &nonce(36)).unwrap_err().1.contains("only shares its files"));
+
+        // Unpaired: refused at once.
+        assert!(unpair("nobody").unwrap_err().contains(&me));
+        unpair(&me).unwrap();
+        assert_eq!(post(&url, "/info", &me, &secret, "{}", now, &nonce(40)).unwrap_err().1, UNKNOWN);
         *DIR.lock().unwrap() = None;
         let _ = fs::remove_dir_all(&dir);
     }

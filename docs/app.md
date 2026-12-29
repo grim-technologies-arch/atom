@@ -31,7 +31,7 @@ Get these from the [releases page](https://github.com/riz3y0/atom/releases):
 2. In the app, tap **Add a computer**. Enter the address it printed and the 8-letter code.
 3. Tap the computer to see its sessions and projects.
 
-The phone and the computer must reach each other: the same Wi-Fi or both on Tailscale. Keep `atom serve` running (in `tmux`, or as a service) while you use the app. Pairing works as in [clustering](manual.md#clustering): the code is used once, and every request is signed with a key that never crosses the network. A paired phone has full access to that computer, like any paired machine.
+The phone and the computer must reach each other: the same Wi-Fi or both on Tailscale. Keep `atom serve` running (in `tmux`, or as a service) while you use the app. Pairing works as in [clustering](manual.md#clustering): the code is used once, and all traffic is encrypted with a key that never crosses the network. The app and the computer both need a version newer than 0.3.11. A paired phone has full access to that computer, like any paired machine.
 
 ## Using it
 
@@ -66,7 +66,7 @@ CI builds every bundle in `.github/workflows/ci.yml` (`app-*` jobs).
 
 ## How it talks to Atom
 
-The app speaks a small JSON protocol over HTTP, under `/app/` on the `atom serve` port. Every request uses the same peer signature as clustering. `atom serve --local` is the desktop variant: it listens on 127.0.0.1 with a random key, prints `{url, peer, secret, name, version}` as one line, and stops when its stdin closes.
+The app speaks a small JSON protocol over HTTP, under `/app/` on the `atom serve` port. Requests and answers are encrypted as in [clustering](manual.md#clustering): the body is a 12-byte nonce followed by ChaCha20-Poly1305 ciphertext, and `x-atom-peer`, `x-atom-time` and `x-atom-nonce` identify the request. `atom serve --local` is the desktop variant: it listens on 127.0.0.1 with a random key, prints `{url, peer, secret, name, version}` as one line, and stops when its stdin closes.
 
 | Path | Body | Answer |
 |---|---|---|

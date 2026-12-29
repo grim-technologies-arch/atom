@@ -144,12 +144,23 @@ The model calls dedicated tools directly: `map` (the whole codebase, a folder or
 - **Swarms (off by default):** `/swarm TEXT` lets the main agent lead up to hundreds of workers on one big job; `/swarm on` or `"swarm": true` in the config lets it decide to. It hands over a graph of tasks, and atom schedules it: what holds up the most goes first, tasks that edit the same files never overlap, the number of workers follows the provider's rate limits (100 at once by default, 256 at most), a broken-off task is tried once more, and a failed one stops only what depends on it. `/swarm` shows the board, `/swarm stop` ends it.
 - **MCP:** servers from your config, over stdio or streamable HTTP. Big servers sit behind one `mcp` tool so their schemas don't ride along in every request.
 
+### What asks first
+
+Without auto-accept, atom asks before anything that changes the machine or sends data out: commands, edits, `python`, `fetch` and `search`. Defining or removing a tool with `make_tool` asks and shows the command, and so does each `my_*` call, with its values filled in.
+
+Reading is free inside the project (the whole repository when you start in a subfolder), the scratchpad and your installed skills. It asks for:
+
+- a path anywhere else, including through a link in the project
+- files that usually hold credentials, such as `.env`, `.netrc`, `*.pem`, `id_ed25519`, `.git/config` or anything in `.ssh` and `.aws`. `grep` leaves these out when it searches a folder.
+
+Subagents can't ask, so without auto-accept they can't do any of this. Approving is not a sandbox: a command or script you approve can read and send whatever you can.
+
 ### Code mode (opt-in)
 
-`atom --code-mode`, or `"code_mode": true` in `config.json`, gives the model **one** tool — `python` — and every other tool becomes a method on `atom` inside it: `atom.read(path=...)`, `atom.grep(...)`, `atom.edit(...)`, `atom.bash(...)`, `atom.elevate(...)`, `atom.call('mcp__server__tool', ...)`, and `atom.tools()` / `atom.help(name)` to discover the rest. Why: one schema (~8 KB instead of ~16 KB), and one round trip for a whole batch of work — a script chains as many calls as it likes and `print`s only the answer, so file bodies and search dumps never enter the conversation. Intermediate values stay in Python between calls.
+`atom --code-mode`, or `"code_mode": true` in `config.json`, gives the model **one** tool for doing things — `python` — next to the reading tools, and every tool becomes a method on `atom` inside it: `atom.read(path=...)`, `atom.grep(...)`, `atom.edit(...)`, `atom.bash(...)`, `atom.elevate(...)`, `atom.call('mcp__server__tool', ...)`, and `atom.tools()` / `atom.help(name)` to discover the rest. Why: one schema (~8 KB instead of ~16 KB), and one round trip for a whole batch of work — a script chains as many calls as it likes and `print`s only the answer, so file bodies and search dumps never enter the conversation. Intermediate values stay in Python between calls.
 
 - **Parallel:** `atom.parallel({'a': ('read', {'path': 'src/main.rs'}), 'b': ('grep', {'pattern': 'fn x', 'path': 'src'})})` runs the calls at once on threads and returns `{key: output}`; a failing call reports its error and maps to `None`.
-- **Approval:** a script that only reads (`atom.map`/`read`/`grep`/`glob`/`symbol`/`job`/`todo`/`memory` plus printing) runs without a prompt; any script that could change the machine asks once, and that one yes covers every call inside it.
+- **Approval:** every script asks once, and that one yes covers every call inside it. A script's text can't prove that it only reads, so there is no exception. `read`, `grep`, `glob`, `map` and `symbol` stay available as direct tools and run without asking, as described in [What asks first](#what-asks-first).
 - **Cannot get stuck:** every script has a deadline (the driver interrupts it), nested calls are capped to what is left of that budget and time out on the socket, `python` can't be called from inside `python`, a blocked session errors after a bounded wait instead of waiting forever, and a panicking tool is reported as an error instead of leaving the call spinning. Without `python3` on PATH, atom ignores `--code-mode` with a warning and sends the individual tools.
 
 Independent calls run in parallel; edits to the same file keep their order. When one response makes several calls, the transcript shows them as one row with progress, elapsed time and the first failure, in the order the model made them. A call that has to wait says why, such as "waiting for the edit to parser.rs", and later calls that touch something else start without waiting behind it. Identical searches in one response run once. A read-only call that hits a timeout, rate limit or dropped connection is retried twice before the model sees the error; commands and edits are never replayed. When a file changed on disk since the model read it, a failed `edit` shows the current lines where it lands so the model can send it again without another read.
@@ -222,14 +233,18 @@ Pair atom on two machines, on a LAN or Tailscale, and the model on one can use t
 atom serve                      # listens on its Tailscale address, port 7477
 atom serve --addr 192.168.1.20  # or on a LAN address
 # it prints a one-time code; on the other machine
-atom pair 100.101.102.103 k7mq2xhp
+atom pair 100.101.102.103 k7mq-2xhp-w9ab-4ntc
 ```
 
 The model then has a `peer` tool: `run` runs any of its tools there (`bash`, `read`, `edit`, `python`, …), `ask` messages the model on that machine, which works there and replies (the conversation continues across asks), and `info` shows its OS, folder, shell and model. `run` and `ask` ask for approval unless auto-accept is on.
 
 The [Atom app](app.md) pairs the same way and uses the same port: on a phone, run `atom serve` and enter the address and code in the app. `atom serve --local` is what the desktop app starts for this computer: it listens on 127.0.0.1 only, with a key it hands to the app.
 
-A paired machine has full access to the serving one: commands, files and its model. Pair only machines you control. Pairing is an X25519 key exchange authenticated by the code (valid for 5 minutes and 5 tries), so neither the code nor the secret crosses the network. Every request is signed with the shared secret, expires after 60 seconds and is never accepted twice. Requests are signed, not encrypted: on Tailscale the connection is encrypted, on a plain LAN anyone on the network can read the traffic. `atom serve` never listens on every interface by itself.
+A paired machine has full access to the serving one: commands, files and its model, without approval there. Pair only machines you control. `atom serve --read-only` limits every paired machine to `read`, `grep`, `glob` and `map` in the folder it was started in (the app needs full access). `atom serve` lists the machines already paired, and `atom unpair NAME` removes one at once.
+
+Pairing is an X25519 key exchange authenticated by the code (16 characters, valid for 5 minutes and 5 tries), so neither the code nor the secret crosses the network. Every request and answer is encrypted and authenticated with ChaCha20-Poly1305, using a key made from the shared secret for that message alone. A request expires after 60 seconds and is never accepted twice. Someone on the network still sees the addresses, the device's name, the kind of request and the sizes. Whoever steals the secret from a config file can read traffic recorded earlier; Tailscale adds protection against that. `atom serve` never listens on every interface by itself.
+
+Machines and apps on 0.3.11 or older can't talk to newer ones: update both sides. Existing pairings keep working after that, but pair again if you once paired over a network you don't trust, since the older 8-character codes were easier to crack.
 
 ## Sessions
 
@@ -288,7 +303,7 @@ Every chat request re-sends the whole conversation, so the context size *is* the
 | `threads`, `fallbacks`, `eager_tools` | Anthropic API features, on by default only for api.anthropic.com |
 | `wire` | OpenAI wire protocol: `auto` (default), `responses`, or `completions` |
 | `code_mode` | route tool calls through one `python` tool (`atom.*` API) instead of one schema per tool; default `false`: the model gets every tool directly *and* `atom.*` inside `python` for chains; `true` keeps only `python` |
-| `lsp`, `sandbox`, `adaptive_effort` | enable/disable built-in LSP (`true`), OS shell sandbox (`false`), and adaptive effort escalation (`true`) |
+| `lsp`, `sandbox`, `adaptive_effort` | enable/disable built-in LSP (`true`), OS sandbox for commands and `python` (`false`; needs bubblewrap on Linux, built in on macOS, not available on Windows: there, commands are refused while it is on), and adaptive effort escalation (`true`) |
 | `brave_api_key`, `google_cse_key` + `google_cse_cx`, `tavily_api_key`, `searx_url` | search tool engines, tried in that order (also `BRAVE_API_KEY`, `GOOGLE_CSE_KEY`/`GOOGLE_CSE_CX`, `TAVILY_API_KEY`, `SEARXNG_URL`); without them it falls back to DuckDuckGo, then to keyless Stack Exchange, Hacker News and Wikipedia |
 | `stt_url`, `stt_key`, `stt_model` | your own [speech to text](#speech-to-text) server, its key (may be `$ENV_VAR`) and the model |
 | `stt_mic` | the microphone to dictate with, by a part of its name; default the system's |
