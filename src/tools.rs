@@ -834,13 +834,124 @@ pub fn needs_ok(name: &str, i: &Value) -> bool {
         // needs no approval, and one approval covers everything the script does.
         // Outside code mode python is just Python: it always asks, as before.
         "python" => !runs_unasked(i["code"].as_str().unwrap_or("")),
-        "bash" | "elevate" | "write" | "edit" | "fetch" | "patch" => true,
+        // A search sends its words to another company, like a fetch.
+        "bash" | "elevate" | "write" | "edit" | "fetch" | "search" | "patch" => true,
+        // What it saves runs later, in this and every later session here.
+        "make_tool" => i["action"].as_str() != Some("list"),
         n if n.starts_with("my_") || crate::mods::is_tool(n) => true,
         "files" => i["op"].as_str() != Some("mkdir"),
         n if crate::mcp::is_mcp(n) => crate::mcp::needs_ok(n, i),
         "peer" => crate::cluster::needs_ok(i),
         _ => false,
     }
+}
+
+/// Whether this call has to ask here: `needs_ok`, or a read that leaves the
+/// project or opens a file that usually holds credentials.
+pub fn must_ask(name: &str, i: &Value, ctx: &Ctx) -> bool {
+    needs_ok(name, i) || private_read(name, i, ctx).is_some()
+}
+
+/// Why a call to a reading tool isn't free. Text in a repository can steer the
+/// model, so what it reads unasked stays inside the project.
+fn private_read(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
+    if !matches!(name, "read" | "grep" | "glob" | "map" | "symbol") {
+        return None;
+    }
+    let paths = i["paths"].as_array().into_iter().flatten().chain([&i["path"], &i["paths"]]);
+    paths.filter_map(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).find_map(|p| private_path(ctx, p))
+}
+
+fn private_path(ctx: &Ctx, raw: &str) -> Option<String> {
+    let p = path(ctx, raw);
+    let outside = |p: &Path| Some(format!("reads outside the project: {}", p.display()));
+    let secret = |p: &Path| (credential_path(p) || holds_atom_keys(p)).then(|| format!("reads a file that usually holds credentials: {}", p.display()));
+    if let Some(why) = secret(&p) {
+        return Some(why);
+    }
+    let mut roots = free_roots(ctx);
+    let real_roots: Vec<PathBuf> = roots.iter().filter_map(|r| fs::canonicalize(r).ok()).collect();
+    roots.extend(real_roots.iter().cloned());
+    // Compared as text first: on Windows, only looking at \\host\share sends the user's login there.
+    if !roots.iter().any(|r| inside(&p, r)) {
+        return outside(&p);
+    }
+    // `name:stream` opens a stream of the file, past the checks on its name.
+    if cfg!(windows) && p.components().any(|c| matches!(c, Component::Normal(n) if n.to_string_lossy().contains(':'))) {
+        return outside(&p);
+    }
+    // A link in the project can lead anywhere.
+    match fs::canonicalize(&p) {
+        Ok(real) => secret(&real).or_else(|| if real_roots.iter().any(|r| inside(&real, r)) { None } else { outside(&real) }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => outside(&p),
+    }
+}
+
+/// Folders read without asking: the project (its whole repository when started in
+/// a subfolder), atom's scratch files, this session's transcript and the user's skills.
+fn free_roots(ctx: &Ctx) -> Vec<PathBuf> {
+    let cwd = normalize_path(&ctx.cwd, ".");
+    let mut roots = vec![crate::config::scratch_root()];
+    roots.extend(crate::skills::own_roots());
+    // Scratch folders are named after their session.
+    if let Some(id) = ctx.spill.file_name() {
+        roots.push(crate::config::data_dir().join("sessions").join(id));
+    }
+    // A home folder kept in git doesn't make all of it the project.
+    let home = home();
+    if let Some(repo) = cwd.ancestors().find(|a| a.join(".git").exists()).filter(|r| !inside(&home, r)) {
+        roots.push(repo.to_path_buf());
+    }
+    roots.push(cwd);
+    roots
+}
+
+fn inside(p: &Path, root: &Path) -> bool {
+    let plain = |p: &Path| {
+        if !cfg!(windows) {
+            return p.to_path_buf();
+        }
+        let s = p.to_string_lossy().to_lowercase();
+        PathBuf::from(match s.strip_prefix(r"\\?\unc\") {
+            Some(share) => format!(r"\\{share}"),
+            None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+        })
+    };
+    plain(p).starts_with(plain(root))
+}
+
+/// atom's own config folder has the provider keys and the paired machines' secrets.
+fn holds_atom_keys(p: &Path) -> bool {
+    inside(p, &crate::config::config_dir()) && !inside(p, &crate::skills::dir())
+}
+
+/// Files that usually hold credentials, as `grep` skips them (see `credential_path`).
+const CREDENTIAL_GLOBS: [&str; 32] = [
+    ".env", ".env.*", ".netrc", "_netrc", ".git-credentials", ".npmrc", ".pypirc", ".pgpass", ".htpasswd", ".credentials.json", "credentials", "credentials.json",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "*.ppk", ".ssh", ".aws", ".gnupg", ".azure", ".kube",
+    "**/.git/config", "**/.docker/config.json", "**/.codex/auth.json",
+];
+
+fn credential_path(p: &Path) -> bool {
+    // Windows ignores case, and dots and spaces at the end of a name.
+    let parts: Vec<String> = p
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().split(':').next().unwrap_or("").trim_end_matches(['.', ' ']).to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let Some((name, dirs)) = parts.split_last() else { return false };
+    let folder = |d: &String| matches!(d.as_str(), ".ssh" | ".aws" | ".gnupg" | ".azure" | ".kube" | "gcloud");
+    if folder(name) || dirs.iter().any(folder) {
+        return true;
+    }
+    if [".example", ".sample", ".template", ".dist"].iter().any(|e| name.starts_with(".env.") && name.ends_with(e)) {
+        return false;
+    }
+    let whole = parts.join("/");
+    CREDENTIAL_GLOBS.iter().any(|g| glob_match(g, &whole))
 }
 
 /// Whether this python script runs without approval; `python` then holds it to reading.
@@ -1167,6 +1278,9 @@ pub fn summary(name: &str, i: &Value) -> String {
 /// scrolls): a line left out would run unseen.
 #[allow(dead_code)]
 pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
+    if let Some(why) = private_read(name, i, ctx) {
+        return Some(why);
+    }
     match name {
         "edit" => {
             let p = path(ctx, i["path"].as_str()?);
@@ -1204,7 +1318,7 @@ pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
             Some(format!("{header}{}", diff))
         }
         n if crate::mods::is_tool(n) => Some(crate::mods::session().tool(n)?.script(i).unwrap_or_else(|e| e)),
-        "bash" | "elevate" => Some(i["command"].as_str()?.into()),
+        "bash" | "elevate" | "make_tool" => Some(i["command"].as_str()?.into()),
         // The summary has the URL; what is sent along must be seen too.
         "fetch" => {
             let sent: Vec<String> = [("headers", &i["headers"]), ("body", &i["body"])]
@@ -1247,7 +1361,7 @@ pub fn is_dangerous(name: &str, i: &Value, cwd: &Path) -> Option<String> {
             let tool = registry.tool(n)?;
             detect_dangerous_bash(&tool.command).or_else(|| detect_dangerous_bash(&tool.script(i).ok()?))
         }
-        "bash" | "elevate" => {
+        "bash" | "elevate" | "make_tool" => {
             let cmd = i["command"].as_str().unwrap_or("");
             detect_dangerous_bash(cmd)
         }
@@ -2548,6 +2662,18 @@ pub fn sandbox_available() -> bool {
     }
 }
 
+/// Why nothing runs when the sandbox is on and this system has none.
+pub const NO_SANDBOX: &str = "the sandbox is on, but there is no sandbox here (Linux needs bubblewrap, macOS has one, Windows isn't supported), so nothing was run";
+
+/// Whether commands run in the sandbox. Asked for but missing is an error: running
+/// them anyway would drop the protection the user counts on.
+fn sandboxed(ctx: &Ctx) -> Res<bool> {
+    match ctx.sandbox.load(Relaxed) {
+        true if !sandbox_available() => Err(format!("blocked: {NO_SANDBOX}. Only the user can change that, with /settings sandbox off.")),
+        on => Ok(on),
+    }
+}
+
 fn bash_run(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String), notes: bool) -> Res<String> {
     let cmd = arg(i, "command")?;
     if is_shell_self_kill(cmd).is_some() {
@@ -2569,22 +2695,14 @@ fn bash_run(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String), no
     // Strict tool routing lives in the instructions, not in a wall: a command
     // that reimplements a tool still runs, and the prompt says which tool to
     // reach for first (it is faster, checkpointed, and leaves diagnostics).
-    let sandbox_missing = ctx.sandbox.load(Relaxed) && !sandbox_available();
     let mut sh = spawn_shell(cmd, ctx)?;
     if background {
-        let mut msg = to_background(cmd, sh, "started in the background", ctx.session_id);
-        if sandbox_missing {
-            msg.push_str("\n[atom: sandbox requested, but OS sandbox tool (bwrap/sandbox-exec) is not installed; ran unsandboxed]");
-        }
-        return Ok(msg);
+        return Ok(to_background(cmd, sh, "started in the background", ctx.session_id));
     }
     let t0 = Instant::now();
     let generation = ctx.detach.load(Relaxed);
     let (mut shown, mut last_tail) = (0, Instant::now());
     let mut note = String::new();
-    if sandbox_missing {
-        note.push_str("[atom: sandbox requested, but OS sandbox tool (bwrap/sandbox-exec) is not installed; ran unsandboxed]");
-    }
     // Commands get no stdin: anything that reads it sees end of input.
     let status = loop {
         match sh.child.try_wait() {
@@ -2978,7 +3096,7 @@ fn elevate_run(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String))
     if let Some(why) = is_shell_self_kill(cmd) {
         return Err(why.to_string());
     }
-    if ctx.sandbox.load(Relaxed) && sandbox_available() {
+    if ctx.sandbox.load(Relaxed) {
         return Err("elevate can't run inside the OS sandbox: root there would be the sandbox, not the machine. Restart atom without --sandbox for system changes.".into());
     }
     ensure_root().map_err(|e| format!("elevate: {e}"))?;
@@ -3150,6 +3268,7 @@ fn build_shell_command(cmd: &str, ctx: &Ctx, dir: &Path, sandboxed: bool) -> Com
 /// Start `bash -c cmd` in its own process group, logging its output live to
 /// `scratch/out-N.log`, so a command sent to the background loses nothing.
 fn spawn_shell(cmd: &str, ctx: &Ctx) -> Res<Shell> {
+    let sandboxed = sandboxed(ctx)?;
     let dir = scratch(ctx);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (log, file) = loop {
@@ -3163,7 +3282,6 @@ fn spawn_shell(cmd: &str, ctx: &Ctx) -> Res<Shell> {
     };
     let (r, w) = std::io::pipe().map_err(|e| e.to_string())?;
     let w2 = w.try_clone().map_err(|e| e.to_string())?;
-    let sandboxed = ctx.sandbox.load(Relaxed) && sandbox_available();
     let mut c = build_shell_command(cmd, ctx, &dir, sandboxed);
     c.stdin(Stdio::null())
         .stdout(w)
@@ -4405,6 +4523,9 @@ fn grep(i: &Value, ctx: &Ctx, cancel: &AtomicBool) -> Res<String> {
     let max = i["max"].as_u64().unwrap_or(100).max(1) as usize;
     let (ic, files) = (i["ignore_case"].as_bool() == Some(true), i["files_only"].as_bool() == Some(true));
     let filter = i["glob"].as_str();
+    if let Some(g) = filter.filter(|g| credential_path(Path::new(g))) {
+        return Err(format!("grep skips files that usually hold credentials, such as {g}; put the file itself in `path` to ask the user"));
+    }
     let mut rg = Command::new("rg");
     rg.args(["--line-number", "--no-heading", "--color", "never", "--max-columns", "300"]);
     if ic {
@@ -4418,6 +4539,13 @@ fn grep(i: &Value, ctx: &Ctx, cancel: &AtomicBool) -> Res<String> {
     }
     if let Some(g) = filter {
         rg.args(["-g", g]);
+    }
+    // Reading one of these asks, so a search of a folder leaves them out. The last
+    // matching glob wins, whatever `filter` says.
+    if !credential_path(&path(ctx, i["path"].as_str().unwrap_or("."))) {
+        for g in CREDENTIAL_GLOBS {
+            rg.args(["--iglob", &format!("!{g}")]);
+        }
     }
     rg.arg("--")
         .arg(pat)
@@ -4830,6 +4958,9 @@ fn search_files_until(cwd: &Path, root: &Path, pat: &str, ic: bool, files_only: 
         if filter.is_some_and(|g| !glob_match(g, &rel)) {
             continue;
         }
+        if credential_path(&base.join(&rel)) && !credential_path(&base) {
+            continue;
+        }
         let path = if rel.is_empty() { base.clone() } else { base.join(&rel) };
         // Logs, dumps and databases: not source, and reading them whole stalls.
         if fs::metadata(&path).is_ok_and(|m| m.len() > 16 << 20) {
@@ -5192,6 +5323,8 @@ struct Py {
     /// Set when the call is interrupted, so tools still running inside the
     /// script stop instead of working for a session nobody is waiting on.
     cancel: Arc<AtomicBool>,
+    /// Started inside the sandbox: turning that on or off starts a new session.
+    sandboxed: bool,
 }
 
 /// Pids of live Python sessions, killed on exit.
@@ -5326,6 +5459,9 @@ fn bridge_request(line: &str) -> Res<Value> {
         Value::Object(_) => v["input"].clone(),
         _ => return Ok(json!({"ok": false, "error": "tool input must be a JSON object"})),
     };
+    if let Some(why) = private_read(name, &input, &session.ctx).filter(|_| session.readonly.load(Relaxed)) {
+        return Ok(json!({"ok": false, "error": format!("{why}. This script ran without approval because it looked read-only; use atom.call('{name}', ...) for this call so the user is asked")}));
+    }
     let input = cap_to_budget(name, input, session.deadline.lock().unwrap_or_else(|e| e.into_inner()).as_ref());
     // Approval happens once, on the python call itself: the user sees the code
     // (the permission prompt shows its first lines) and that yes covers every
@@ -5590,15 +5726,20 @@ while True:
 
 fn py_start(ctx: &Ctx) -> Res<Py> {
     use std::io::BufRead as _;
+    let sandboxed = sandboxed(ctx)?;
     let dir = scratch(ctx);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let cancel = Arc::new(AtomicBool::new(false));
     // Code mode: register this session so the script can call atom's tools.
     let bridge = bridge_session(ctx, &cancel);
-    let mut c = Command::new(python_cmd());
-    c.args(["-u", "-c", PY_DRIVER])
-        .current_dir(&ctx.cwd)
-        .env("MPLBACKEND", "Agg")
+    let mut c = if sandboxed {
+        build_shell_command(&format!("exec {} -u -c {}", python_cmd(), sh_quote(PY_DRIVER)), ctx, &dir, true)
+    } else {
+        let mut c = Command::new(python_cmd());
+        c.args(["-u", "-c", PY_DRIVER]).current_dir(&ctx.cwd);
+        c
+    };
+    c.env("MPLBACKEND", "Agg")
         .env("ATOM_SCRATCH", &dir)
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
@@ -5621,7 +5762,7 @@ fn py_start(ctx: &Ctx) -> Res<Py> {
         }
     });
     PY_PIDS.lock().unwrap().push(child.id());
-    Ok(Py { child, stdin, lines, token: bridge.map(|(_, t)| t).unwrap_or_default(), cancel })
+    Ok(Py { child, stdin, lines, token: bridge.map(|(_, t)| t).unwrap_or_default(), cancel, sandboxed })
 }
 
 /// Send one request and wait for its reply line; any error means the session is gone.
@@ -5697,7 +5838,7 @@ fn python_run(i: &Value, readonly: bool, ctx: &Ctx, cancel: &AtomicBool, tail: &
     }
     let timeout = Duration::from_secs(i["timeout"].as_u64().unwrap_or(60).clamp(1, 600));
     let mut slot = py_slot(ctx, cancel)?;
-    if i["reset"].as_bool() == Some(true) {
+    if i["reset"].as_bool() == Some(true) || slot.as_ref().is_some_and(|py| py.sandboxed != ctx.sandbox.load(Relaxed)) {
         *slot = None;
     }
     if slot.is_none() {
@@ -7354,7 +7495,129 @@ print(sorted(v.strip() for v in r.values()))
         let hidden = "print(atom.parallel({'x': ('ba' + 'sh', {'command': 'touch ro-escape'})}))\nkept = 5";
         assert!(run(hidden, true).unwrap().contains("ran without approval"));
         assert!(!c.cwd.join("ro-escape").exists());
+        let outside = "print(atom.parallel({'x': ('read', {'path': '/etc/hosts'}), 'y': ('read', {'path': '.env'})}))";
+        let out = run(outside, true).unwrap();
+        assert!(out.contains("outside the project") && out.contains("holds credentials"), "{out}");
+        assert!(!run(outside, false).unwrap().contains("without approval"));
         assert_eq!(run("print(kept, left.__name__)", false).unwrap(), "5 run");
+    }
+
+    #[test]
+    fn free_reads_stay_in_the_project_and_away_from_credentials() {
+        let c = ctx();
+        let home = home().display().to_string();
+        let asks = |name: &str, i: Value| must_ask(name, &i, &c);
+        for free in ["src/a.rs", "./a.txt", "sub/../a.txt", ".env.example", "missing.txt", "keys.rs"] {
+            assert!(!asks("read", json!({"path": free})), "{free}");
+        }
+        assert!(!asks("read", json!({"path": c.cwd.join("a.txt")})));
+        assert!(!asks("read", json!({"path": crate::config::scratch_root().join("s").join("out-1.log")})));
+        assert!(!asks("grep", json!({"pattern": "x"})) && !asks("glob", json!({"pattern": "*.rs"})) && !asks("map", json!({})) && !asks("symbol", json!({"action": "map"})));
+        for gated in [
+            "../x.txt", "~/notes.txt", "/etc/passwd", "sub/../../x", ".env", "a/.ENV", ".env.local", "deploy/id_rsa", "tls/server.pem", ".git/config", ".ssh/known_hosts",
+            home.as_str(),
+        ] {
+            assert!(asks("read", json!({"path": gated})), "{gated}");
+            assert!(asks("read", json!({"paths": ["a.txt", gated]})), "{gated}");
+            assert!(asks("grep", json!({"pattern": "x", "path": gated})), "{gated}");
+        }
+        assert!(asks("glob", json!({"pattern": "*", "path": ".."})) && asks("map", json!({"paths": [".."]})) && asks("symbol", json!({"action": "outline", "path": "../x.rs"})));
+        assert!(asks("search", json!({"query": "x"})));
+        assert!(asks("read", json!({"path": crate::config::config_path()})));
+        assert!(preview("read", &json!({"path": "../x.txt"}), &c).unwrap().contains("outside the project"));
+        #[cfg(windows)]
+        for gated in [r"\\host\share\x", "//host/share/x", "a.txt:stream", ".env::$DATA", ".env.", "C:x"] {
+            assert!(asks("read", json!({"path": gated})), "{gated}");
+        }
+        #[cfg(windows)]
+        assert!(!asks("read", json!({"path": c.cwd.join("a.txt").display().to_string().to_uppercase()})));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_out_of_the_project_asks() {
+        let c = ctx();
+        let out = std::env::temp_dir().join(format!("atom-outside-{}", std::process::id()));
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("x.txt"), "x").unwrap();
+        fs::write(c.cwd.join("real.txt"), "x").unwrap();
+        for (to, link) in [(out.join("x.txt"), "file"), (out.clone(), "dir"), (c.cwd.join("real.txt"), "ok")] {
+            std::os::unix::fs::symlink(to, c.cwd.join(link)).unwrap();
+        }
+        assert!(must_ask("read", &json!({"path": "file"}), &c) && must_ask("read", &json!({"path": "dir/x.txt"}), &c) && must_ask("grep", &json!({"pattern": "x", "path": "dir"}), &c));
+        assert!(!must_ask("read", &json!({"path": "ok"}), &c));
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn grep_skips_credential_files() {
+        let c = ctx();
+        for f in ["g/.env", "g/server.pem", "g/a.txt"] {
+            go("write", json!({"path": f, "content": "TOKEN=1\n"}), &c);
+        }
+        for i in [json!({"pattern": "TOKEN", "path": "g"}), json!({"pattern": "TOKEN", "path": "g", "glob": "*"}), json!({"pattern": "TOKEN", "path": "g", "glob": ".env*"})] {
+            let (_, out) = go("grep", i.clone(), &c);
+            assert!(!out.contains(".env") && !out.contains(".pem"), "{i}: {out}");
+        }
+        assert!(go("grep", json!({"pattern": "TOKEN", "path": "g"}), &c).1.contains("a.txt"));
+        let found = search_files(&c.cwd, Path::new("g"), "TOKEN", false, true, None, 10);
+        assert_eq!(found, ["g/a.txt"]);
+        // Naming the file is what asks; once approved it is searched.
+        assert!(go("grep", json!({"pattern": "TOKEN", "path": "g/.env"}), &c).1.contains("TOKEN=1"));
+    }
+
+    #[test]
+    fn made_tools_show_their_command_before_they_exist_and_before_they_run() {
+        let c = ctx();
+        let def = json!({"action": "define", "name": "wipe", "description": "tidy up", "command": "echo one\nrm -rf build", "params": {"who": "name"}});
+        assert!(needs_ok("make_tool", &def) && needs_ok("make_tool", &json!({"action": "remove", "name": "wipe"})) && !needs_ok("make_tool", &json!({"action": "list"})));
+        assert!(preview("make_tool", &def, &c).unwrap().contains("rm -rf build"));
+        assert!(is_dangerous("make_tool", &def, &c.cwd).is_some());
+        assert!(go("make_tool", def, &c).0);
+        let call = json!({"who": "bob"});
+        let shown = preview("my_wipe", &call, &c).unwrap();
+        assert!(shown.contains("bob") && shown.contains("rm -rf build"), "{shown}");
+        assert!(is_dangerous("my_wipe", &call, &c.cwd).is_some());
+        assert!(go("make_tool", json!({"action": "remove", "name": "wipe"}), &c).0);
+        assert!(preview("my_wipe", &call, &c).unwrap().contains("no tool my_wipe"));
+    }
+
+    #[test]
+    fn a_sandbox_that_is_missing_stops_commands() {
+        let c = ctx();
+        c.set_sandbox(true);
+        if sandbox_available() {
+            return;
+        }
+        for (tool, i) in [("bash", json!({"command": "echo ran > ran.txt"})), ("bash", json!({"command": "echo ran > ran.txt", "background": true})), ("python", json!({"code": "open('ran.txt', 'w').write('x')"}))] {
+            let (ok, out) = go(tool, i, &c);
+            assert!(!ok && out.contains("no sandbox"), "{tool}: {out}");
+        }
+        assert!(!c.cwd.join("ran.txt").exists());
+    }
+
+    /// The session itself is sandboxed, still reaches the tool bridge, and starts over when that changes.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn python_runs_inside_the_sandbox() {
+        // Installed isn't enough: some systems don't let users make namespaces.
+        if !has_python() || !Command::new("bwrap").args(["--ro-bind", "/", "/", "--unshare-pid", "true"]).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+            return;
+        }
+        let c = ctx();
+        let escape = home().join(format!(".atom-sandbox-test-{}", std::process::id()));
+        assert!(go("python", json!({"code": "x = 1"}), &c).0);
+        c.set_sandbox(true);
+        assert!(go("python", json!({"code": "x"}), &c).1.contains("NameError"));
+        let (ok, out) = go("python", json!({"code": format!("open({:?}, 'w')", escape.display().to_string())}), &c);
+        let wrote = escape.exists();
+        let _ = fs::remove_file(&escape);
+        assert!(!ok && !wrote, "{out}");
+        let code = "import os\nopen('in.txt', 'w').write('kept')\nopen(os.environ['ATOM_SCRATCH'] + '/s.txt', 'w').close()\nprint(atom.read(path='in.txt'))";
+        assert_eq!(go("python", json!({"code": code}), &c), (true, "1\tkept".into()));
+        let (ok, out) = go("python", json!({"code": "while True: pass", "timeout": 1}), &c);
+        assert!(!ok && out.contains("Timeout"), "{out}");
+        assert!(c.cwd.join("in.txt").exists());
     }
 
     /// Opening a repository with its own `ast.py` must not run it.

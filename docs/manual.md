@@ -67,7 +67,7 @@ Commands: `/status`, `/tools`, `/model`, `/effort`, `/fast`, `/compact`, `/prune
 - `/lsp` inspects active/detected language servers and current diagnostic counts.
 - `/memory` lists persistent project lessons learned for the current repository.
 
-From the shell: `atom -c` continues the last session here, `atom -r [ID]` picks or resumes a session, `-m provider:model` and `--effort LEVEL` override model and reasoning effort, `--wire auto|responses|completions` selects the OpenAI wire protocol, `--sandbox` isolates shell commands inside an OS sandbox (`bwrap` on Linux / `sandbox-exec` on macOS), `--no-lsp` disables the built-in LSP client, `--slim` starts in aggressive context-diet mode, `atom -p "prompt"` runs once and prints (reads piped stdin; add `--json` for structured output), `atom models` lists models across all configured and discovered providers, `atom mcp` lists MCP tools, and `atom serve` / `atom pair` connect machines (below).
+From the shell: `atom -c` continues the last session here, `atom -r [ID]` picks or resumes a session, `-m provider:model` and `--effort LEVEL` override model and reasoning effort, `--wire auto|responses|completions` selects the OpenAI wire protocol, `--sandbox` isolates shell commands and `python` inside an OS sandbox (`bwrap` on Linux / `sandbox-exec` on macOS), `--no-lsp` disables the built-in LSP client, `--slim` starts in aggressive context-diet mode, `atom -p "prompt"` runs once and prints (reads piped stdin; add `--json` for structured output), `atom models` lists models across all configured and discovered providers, `atom mcp` lists MCP tools, and `atom serve` / `atom pair` connect machines (below).
 
 ## Workspace and previews
 
@@ -144,12 +144,23 @@ The model calls dedicated tools directly: `map` (the whole codebase, a folder or
 - **Swarms (off by default):** `/swarm TEXT` lets the main agent lead up to hundreds of workers on one big job; `/swarm on` or `"swarm": true` in the config lets it decide to. It hands over a graph of tasks, and atom schedules it: what holds up the most goes first, tasks that edit the same files never overlap, the number of workers follows the provider's rate limits (100 at once by default, 256 at most), a broken-off task is tried once more, and a failed one stops only what depends on it. `/swarm` shows the board, `/swarm stop` ends it.
 - **MCP:** servers from your config, over stdio or streamable HTTP. Big servers sit behind one `mcp` tool so their schemas don't ride along in every request.
 
+### What asks first
+
+Without auto-accept, atom asks before anything that changes the machine or sends data out: commands, edits, `python`, `fetch` and `search`. Defining or removing a tool with `make_tool` asks and shows the command, and so does each `my_*` call, with its values filled in.
+
+Reading is free inside the project (the whole repository when you start in a subfolder), the scratchpad, this session's transcript and your installed skills. It asks for:
+
+- a path anywhere else, including through a link in the project
+- files that usually hold credentials, such as `.env`, `.netrc`, `*.pem`, `id_ed25519`, `.git/config` or anything in `.ssh` and `.aws`. `grep` leaves these out when it searches a folder.
+
+Subagents can't ask, so without auto-accept they can't do any of this. Approving is not a sandbox: a command or script you approve can read and send whatever you can.
+
 ### Code mode (opt-in)
 
 `atom --code-mode`, or `"code_mode": true` in `config.json`, gives the model **one** tool — `python` — and every other tool becomes a method on `atom` inside it: `atom.read(path=...)`, `atom.grep(...)`, `atom.edit(...)`, `atom.bash(...)`, `atom.elevate(...)`, `atom.call('mcp__server__tool', ...)`, and `atom.tools()` / `atom.help(name)` to discover the rest. Why: one schema (~8 KB instead of ~16 KB), and one round trip for a whole batch of work — a script chains as many calls as it likes and `print`s only the answer, so file bodies and search dumps never enter the conversation. Intermediate values stay in Python between calls.
 
 - **Parallel:** `atom.parallel({'a': ('read', {'path': 'src/main.rs'}), 'b': ('grep', {'pattern': 'fn x', 'path': 'src'})})` runs the calls at once on threads and returns `{key: output}`; a failing call reports its error and maps to `None`.
-- **Approval:** a script that only reads (`atom.map`/`read`/`grep`/`glob`/`symbol`/`job`/`todo`/`memory` plus printing) runs without a prompt; any other script, including one that uses variables from an earlier call, asks once, and that one yes covers every call inside it.
+- **Approval:** a script that only reads (`atom.map`/`read`/`grep`/`glob`/`symbol`/`job`/`todo`/`memory` plus printing) runs without a prompt, and may read only what [needs no question](#what-asks-first); any other script, including one that uses variables from an earlier call, asks once, and that one yes covers every call inside it.
 - **Cannot get stuck:** every script has a deadline (the driver interrupts it), nested calls are capped to what is left of that budget and time out on the socket, `python` can't be called from inside `python`, a blocked session errors after a bounded wait instead of waiting forever, and a panicking tool is reported as an error instead of leaving the call spinning. Without `python3` on PATH, atom ignores `--code-mode` with a warning and sends the individual tools.
 
 Independent calls run in parallel; edits to the same file keep their order. When one response makes several calls, the transcript shows them as one row with progress, elapsed time and the first failure, in the order the model made them. A call that has to wait says why, such as "waiting for the edit to parser.rs", and later calls that touch something else start without waiting behind it. Identical searches in one response run once. A read-only call that hits a timeout, rate limit or dropped connection is retried twice before the model sees the error; commands and edits are never replayed. When a file changed on disk since the model read it, a failed `edit` shows the current lines where it lands so the model can send it again without another read.
@@ -293,7 +304,7 @@ An `npx` server ignores packages installed in the project atom is opened in, and
 | `threads`, `fallbacks`, `eager_tools` | Anthropic API features, on by default only for api.anthropic.com |
 | `wire` | OpenAI wire protocol: `auto` (default), `responses`, or `completions` |
 | `code_mode` | route tool calls through one `python` tool (`atom.*` API) instead of one schema per tool; default `false`: the model gets every tool directly *and* `atom.*` inside `python` for chains; `true` keeps only `python` |
-| `lsp`, `sandbox`, `adaptive_effort` | enable/disable built-in LSP (`true`), OS shell sandbox (`false`), and adaptive effort escalation (`true`) |
+| `lsp`, `sandbox`, `adaptive_effort` | enable/disable built-in LSP (`true`), OS sandbox for commands and `python` (`false`; needs bubblewrap on Linux, built in on macOS, not available on Windows; commands are refused while it is on but missing), and adaptive effort escalation (`true`) |
 | `brave_api_key`, `google_cse_key` + `google_cse_cx`, `tavily_api_key`, `searx_url` | search tool engines, tried in that order (also `BRAVE_API_KEY`, `GOOGLE_CSE_KEY`/`GOOGLE_CSE_CX`, `TAVILY_API_KEY`, `SEARXNG_URL`); without them it falls back to DuckDuckGo, then to keyless Stack Exchange, Hacker News and Wikipedia |
 | `stt_url`, `stt_key`, `stt_model` | your own [speech to text](#speech-to-text) server, its key (may be `$ENV_VAR`) and the model |
 | `stt_mic` | the microphone to dictate with, by a part of its name; default the system's |

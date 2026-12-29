@@ -364,7 +364,7 @@ fn main() {
         settings::set_by_flag("sandbox", "--sandbox");
         set_raw_flag(&mut cfg, "sandbox", serde_json::Value::Bool(true));
         if !tools::sandbox_available() {
-            eprintln!("atom: warning: --sandbox requested, but no OS sandbox backend (bwrap/sandbox-exec) is available on this system");
+            fail(format!("--sandbox: {}", tools::NO_SANDBOX));
         }
     }
     if opts.no_lsp {

@@ -1023,7 +1023,7 @@ impl Exec {
             return;
         }
         let non_early_tool = matches!(name, "settings" | "ask" | "todo" | "make_tool" | "files" | "task" | "agent" | "swarm" | "job" | "memory");
-        let read_only = !non_early_tool && !tools::needs_ok(name, &b["input"]);
+        let read_only = !non_early_tool && !tools::must_ask(name, &b["input"], &self.ctx);
         let blocked_by_deferred = self.deferred_barrier || self.deferred.iter().any(|d| clash(&u, d));
         let clear = !self.busy(&u) && !blocked_by_deferred && self.pending < MAX_PARALLEL;
         if read_only && clear && b["input"].get("_invalid_json").is_none() {
@@ -4551,11 +4551,12 @@ impl Agent {
                 if halt || self.cancel.load(Relaxed) {
                     break;
                 }
-                if tools::needs_ok(name, &c["input"]) && !self.auto.load(Relaxed) && self.sub {
+                let asks = !self.auto.load(Relaxed) && tools::must_ask(name, &c["input"], &self.tctx);
+                if asks && self.sub {
                     denied.push(id.to_string());
                     continue;
                 }
-                if tools::needs_ok(name, &c["input"]) && !self.auto.load(Relaxed) {
+                if asks {
                     ex.note(c, CallState::Approval, emit);
                     let (tx, rx) = mpsc::channel();
                     emit(Ev::Ask(ask_request(name, &c["input"], &self.tctx), tx));

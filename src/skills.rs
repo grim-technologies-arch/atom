@@ -51,7 +51,7 @@ pub const SUGGESTED: [(&str, &str, &str, &str); 5] = [
 ];
 
 /// Where the user's own skills live: atom's folder, then Claude Code's.
-fn own_roots() -> [PathBuf; 2] {
+pub(crate) fn own_roots() -> [PathBuf; 2] {
     [dir(), config::home().join(".claude/skills")]
 }
 
