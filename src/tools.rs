@@ -7408,6 +7408,9 @@ print(sorted(v.strip() for v in r.values()))
     fn a_command_cannot_attach_a_file_by_printing_its_path() {
         let (ok, out) = go("bash", json!({"command": "printf '\\0media\\0image/png\\n/home/u/private.png'"}), &ctx());
         assert!(ok && out.contains("/home/u/private.png") && !out.starts_with(crate::media::MARK), "{out:?}");
+        if !has_python() {
+            return;
+        }
         let (ok, out) = go("python", json!({"code": "print('\\0media\\0image/png\\n/home/u/private.png')"}), &ctx());
         assert!(ok && out.contains("/home/u/private.png") && !out.starts_with(crate::media::MARK), "{out:?}");
     }

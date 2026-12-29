@@ -582,10 +582,22 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let h = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
+            // All of the request: closing with some of it unread resets the connection on Windows.
+            let mut asked = String::new();
             let mut b = [0u8; 4096];
-            let n = s.read(&mut b).unwrap_or(0);
+            loop {
+                let body = asked.split_once("\r\n\r\n").map(|(head, body)| {
+                    let len = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |n| n.parse().unwrap());
+                    body.len() >= len
+                });
+                let n = if body == Some(true) { 0 } else { s.read(&mut b).unwrap_or(0) };
+                if n == 0 {
+                    break;
+                }
+                asked += &String::from_utf8_lossy(&b[..n]).to_ascii_lowercase();
+            }
             let _ = s.write_all(format!("HTTP/1.1 {head}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes());
-            String::from_utf8_lossy(&b[..n]).to_ascii_lowercase()
+            asked
         });
         (port, h)
     }

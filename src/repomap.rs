@@ -4873,7 +4873,8 @@ mod tests {
             d.write(rel, &text);
             let t = Instant::now();
             let _ = parse_file(&d.path, &Stale { rel: rel.into(), mtime: UNIX_EPOCH, size: text.len() as u64, lang });
-            assert!(t.elapsed() < Duration::from_secs(20), "{rel}: {:?}", t.elapsed());
+            // Seconds natively, most of a minute on CI's emulated RISC-V, many minutes when quadratic.
+            assert!(t.elapsed() < Duration::from_secs(120), "{rel}: {:?}", t.elapsed());
         }
     }
 
